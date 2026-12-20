@@ -42,3 +42,4 @@ outputs/
 !data/*.parquet
 # Public images for the tutorial in docs/
 !docs/*.png
+.virtual_documents/
