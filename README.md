@@ -190,8 +190,7 @@ See the [Measurement dictionary](erpa/MEASUREMENTS.md) for every scalar definiti
 Run the automated test suite from the repository root:
 
 ```bash
-pytest                  # full suite
-pytest -m "not slow"    # fast synthetic ground-truth and doctest checks only
+pytest
 ```
 
 Tested Python environments and numerical tolerances appear in [docs/validation.md](docs/validation.md). Keep three experimental boundaries in mind on your own data:
