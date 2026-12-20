@@ -8,7 +8,7 @@
 |---|---|---|---|---|
 | Session Viewer | What do the animal's two-dimensional (2D) trajectory, head orientation, and continuous time series look like on a single trial? | `erpa-viewer` | `python -m erpa.extras.viewer` | `viewer` |
 | Trajectory Extremes Browser | How do spatial trajectories compare across metric extremes, tertiles, or categorical trial labels? | `erpa-extremes-viewer` | `python -m erpa.extras.extremes_viewer` | `viewer` |
-| Angle Explorer | How do head and movement directions translate into ERPA's five cosine and sine orientation signals? ([Illustrated guide](angle_explorer/README.md)) | `erpa-angle-explorer` | `python -m erpa.extras.angle_explorer` | `plotting` |
+| Angle Explorer | How do head and movement directions translate into ERPA's five cosine and sine orientation signals? | `erpa-angle-explorer` | `python -m erpa.extras.angle_explorer` | `plotting` |
 
 In `erpa-viewer`, the **Trajectory range** selector toggles the spatial arena panel between the full saved trial buffer and the decision window from center entry through choice entry. Meanwhile, the time-series panels retain their full saved time range. Use **Save viewing figure (SVG / PNG)…** to export the active trial view as an editable-text Scalable Vector Graphics (SVG) file or a $300\text{ DPI}$ (dots per inch) Portable Network Graphics (PNG) file. The viewer shifts decision-anchored cumulative traces (`decision_cumulative_*` and `decision_time_*`) at display time so they start at zero at center entry while leaving saved Parquet values unchanged.
 

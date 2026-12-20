@@ -13,7 +13,7 @@ Across Linux test runs recorded on 2026-12-08 and 2026-12-09; all automated chec
 | Python 3.10, NumPy 2.2.6, pandas 2.3.3 | GitHub Actions workflow matrix | `All passed` (56 s) |
 | Python 3.13, NumPy 2.5.3, pandas 3.0.5 | `test`, `trajectory`, and `motifs` (2026-12-09) | `All passed` (42 s) |
 
-Both wheel (`.whl`) and source (`.tar.gz`) distributions build cleanly. Installing the wheel outside the repository root imports `erpa` and `erpa_dynamics` cleanly and bundles `erpa/MEASUREMENTS.md`, the `erpa/extras/angle_explorer/` guide and figures, `erpa/plotting/COLORS.md`, and GPL-3.0 and LAMA provenance notices.
+Both wheel (`.whl`) and source (`.tar.gz`) distributions build cleanly. Installing the wheel outside the repository root imports `erpa` and `erpa_dynamics` cleanly and bundles `erpa/MEASUREMENTS.md`, `erpa/plotting/COLORS.md`, and GPL-3.0 and LAMA provenance notices.
 
 Install the test dependencies with `pip install -e ".[test,trajectory,motifs]"` and run the test suite from the repository root:
 

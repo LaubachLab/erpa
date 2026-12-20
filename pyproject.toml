@@ -78,7 +78,6 @@ namespaces = false
 "erpa" = ["MEASUREMENTS.md"]
 "erpa.plotting" = ["COLORS.md"]
 "erpa.extras" = ["*.md"]
-"erpa.extras.angle_explorer" = ["*.md", "*.pdf", "images/png/*.png", "images/svg/*.svg"]
 "erpa_dynamics.analysis" = ["*.md", "_motif_licenses/LICENSE", "_motif_licenses/*.json"]
 
 [tool.pytest.ini_options]

@@ -1,6 +1,6 @@
 # Head and Path Angles
 
-In freely moving decision tasks, where the head points (**head direction**) and where the body moves (**path direction**) often diverge. For example, an animal may sweep its head toward an alternative port before redirecting its body, or it may back out of the center port. This guide defines the angular reference frames, frame-by-frame orientation time series, center-entry (`_init`) trial snapshots, and gap-safe Gaussian smoothing rules in Event-Related Pose Analysis (ERPA). Read the [Angle guide](../erpa/extras/angle_explorer/README.md) first for an illustrated visual primer.
+In freely moving decision tasks, where the head points (**head direction**) and where the body moves (**path direction**) often diverge. For example, an animal may sweep its head toward an alternative port before redirecting its body, or it may back out of the center port. This guide defines the angular reference frames, frame-by-frame orientation time series, center-entry (`_init`) trial snapshots, and gap-safe Gaussian smoothing rules in Event-Related Pose Analysis (ERPA).
 
 ## Head Direction, Path Direction, and Alignment
 
@@ -179,7 +179,6 @@ Both `scalars_df.attrs` and `continuous_df.attrs` store the exact angular settin
 
 ## Related Guides
 
-- [Angle guide](../erpa/extras/angle_explorer/README.md): Illustrated geometry of cosines, sines, and reference frames with the interactive `erpa-angle-explorer`.
 - [The eight movement signals](../erpa_dynamics/analysis/MOVEMENT_MEASURES.md): Continuous angle signals and `"chosen_axis"` vs. `"chosen_port"` conventions for motif searches.
 - [Measurement dictionary](../erpa/MEASUREMENTS.md): Definitions, windows, and units for all per-trial scalar measures.
 - [Validation](validation.md): Synthetic ground-truth tests verifying angular conventions and mirroring.

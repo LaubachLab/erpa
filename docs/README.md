@@ -4,7 +4,7 @@ These guides explain every step of Event-Related Pose Analysis (ERPA). They cove
 
 Read the root [README](../README.md) first for installation instructions and a quick start on the included `MW02` session. If you are new to ERPA, start with these three documents in order:
 
-1. **Visualizing orientation:** [Angle guide](../erpa/extras/angle_explorer/README.md) illustrates head direction, path direction, and head-path alignment.
+1. **Visualizing orientation:** [Head and path angles](angles.md) defines head direction, path direction, and head-path alignment.
 2. **Building analysis tables:** [Preprocessing](preprocessing.md) explains how to turn raw pose and trial files into quality-checked tables.
 3. **Looking up trial metrics:** [Measurement dictionary](../erpa/MEASUREMENTS.md) defines the time window, coordinate reference, and physical unit of every per-trial measure.
 
@@ -24,7 +24,6 @@ Read the root [README](../README.md) first for installation instructions and a q
 | [Measurement dictionary](../erpa/MEASUREMENTS.md) | Reference table for all 44 standard per-trial scalar measures and `lin_vel_lag`, including windows and units (`s`, `cm/s`, radians (`rad`), `rad/s`, and `port spacings`). |
 | [Head and path angles](angles.md) | The `axis`, `chosen`, `target`, and port-bearing coordinate frames, frame-by-frame angular columns, center-entry (`_init`) snapshots, and gap-safe Gaussian smoothing. |
 | [The eight movement signals](../erpa_dynamics/analysis/MOVEMENT_MEASURES.md) | Continuous cosine, sine, alignment, turning-rate, and speed time series used for motif discovery under `"chosen_axis"` and `"chosen_port"` references. |
-| [Angle guide](../erpa/extras/angle_explorer/README.md) | Illustrated geometric primer on trigonometric angle representations and the interactive `erpa-angle-explorer` tool. |
 
 ## Trial-Level and Time-Series Analyses
 

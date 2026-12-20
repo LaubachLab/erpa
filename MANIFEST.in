@@ -4,7 +4,7 @@ recursive-include tutorial *.md *.ipynb
 recursive-include notebooks *.md *.ipynb
 recursive-include data *.md
 recursive-include tests *.py *.md
-recursive-include erpa *.md *.json *.cff *.pdf *.png *.svg LICENSE
+recursive-include erpa *.md *.json *.cff LICENSE
 recursive-include erpa_dynamics *.md *.json LICENSE
 global-exclude *.pyc *.pyo *.nbc *.nbi
 prune build

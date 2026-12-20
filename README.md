@@ -201,7 +201,7 @@ Tested Python environments and numerical tolerances appear in [docs/validation.m
 
 ## Documentation Map
 
-- **Start here:** [Angle guide](erpa/extras/angle_explorer/README.md) (illustrated head/path orientation primer) and [Measurement dictionary](erpa/MEASUREMENTS.md) (every trial measure's window, reference, and unit).
+- **Start here:** [Measurement dictionary](erpa/MEASUREMENTS.md) (every trial measure's window, reference, and unit).
 - **In-depth technical guides:** [docs/README.md](docs/README.md) indexes all guides covering input formats, identities, preprocessing, clock alignment, angles, trajectory analysis, functional data analysis, movement motifs, trial plotting, and validation.
 - **Release history:** [CHANGELOG.md](CHANGELOG.md) details breaking changes from the July and August 2026 releases (files saved by those early versions are incompatible with `2026.12.21`; reprocess raw sessions directly).
 

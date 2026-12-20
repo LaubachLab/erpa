@@ -17,7 +17,7 @@ ERPA summarizes frame-by-frame movement dynamics across eight continuous channel
 | `abs_path_turn_rate` | Unsigned turning speed of the travel trajectory (`abs(path_turn_rate)`), regardless of turn direction. | $\text{rad/s}$ ($\ge 0$) |
 | `lin_speed` | Instantaneous two-dimensional (2D) linear speed of the body centroid. | $\text{cm/s}$ ($\ge 0$) |
 
-ERPA stores directions as `(cos, sin)` pairs rather than raw angles so that rotations across $\pm \pi\text{ rad}$ ($\pm 180^\circ$) avoid artificial wrap-around jumps. See the [Angle Explorer illustrated guide](../../erpa/extras/angle_explorer/README.md) for visual examples.
+ERPA stores directions as `(cos, sin)` pairs rather than raw angles so that rotations across $\pm \pi\text{ rad}$ ($\pm 180^\circ$) avoid artificial wrap-around jumps.
 
 ## Choosing the Orientation Reference (`angle_reference`)
 
