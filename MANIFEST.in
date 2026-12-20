@@ -1,0 +1,12 @@
+include README.md CHANGELOG.md CITATION.cff LICENSE THIRD_PARTY_NOTICES.md
+recursive-include docs *.md
+recursive-include tutorial *.md *.ipynb
+recursive-include notebooks *.md *.ipynb
+recursive-include data *.md
+recursive-include tests *.py *.md
+recursive-include erpa *.md *.json *.cff *.pdf *.png *.svg LICENSE
+recursive-include erpa_dynamics *.md *.json LICENSE
+global-exclude *.pyc *.pyo *.nbc *.nbi
+prune build
+prune dist
+prune outputs

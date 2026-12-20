@@ -1,0 +1,14 @@
+{
+  "repository": "https://github.com/patrickzib/leitmotifs",
+  "commit": "9c8ab639ecd4e8bac182311bd624109fcec1550e",
+  "upstream_file": "leitmotifs/lama.py",
+  "upstream_file_sha256": "16f39a11cc7671f39f58feeadb6d68748abeb47a1f52ad95890776f6a4a0ee67",
+  "functions": [
+    "get_pairwise_extent",
+    "get_pairwise_extent_raw",
+    "run_LAMA",
+    "find_elbow_points"
+  ],
+  "function_body_changes": false,
+  "license": "GPL-3.0"
+}

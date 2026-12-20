@@ -1,0 +1,42 @@
+[
+  {
+    "animal_id": "MW02",
+    "session_id": "2026-03-18",
+    "h5_path": "MW02_031826.h5",
+    "method": "mean of four coordinate-wise medians; finite xy pairs only",
+    "port_nodes": {
+      "center": [
+        "LL_Center",
+        "UL_Center",
+        "LR_Center",
+        "UR_Center"
+      ],
+      "choice_L": [
+        "LL_ChoiceL",
+        "UL_ChoiceL",
+        "LR_ChoiceL",
+        "UR_ChoiceL"
+      ],
+      "choice_R": [
+        "LL_ChoiceR",
+        "UL_ChoiceR",
+        "LR_ChoiceR",
+        "UR_ChoiceR"
+      ]
+    },
+    "ports_px": {
+      "center": [
+        897.6846313476562,
+        354.6447448730469
+      ],
+      "choice_L": [
+        893.4569244384766,
+        183.66533088684082
+      ],
+      "choice_R": [
+        896.6580657958984,
+        522.6101493835449
+      ]
+    }
+  }
+]

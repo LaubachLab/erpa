@@ -56,39 +56,56 @@ def _varimax(L, max_iter=100, tol=1e-6):
 
 
 def pca_ordination(table, measures=None, n_components=4, standardize=True):
-    """
-    Compute PCA ordination for selected measure columns.
+    """Summarize how trials vary across many measures with principal components.
 
-    Rows with missing values in selected measures are dropped before PCA.
-    Standardization is applied by default so that measures with larger numerical
-    scales do not dominate the components.
+    Trials with a missing value in a chosen measure are dropped first. By
+    default each measure is rescaled to mean 0 and standard deviation 1, so
+    measures with large numbers do not dominate. The components with an
+    eigenvalue above 1 are also rotated with varimax, which makes each
+    component load on fewer measures. The unrotated results are kept.
 
     Parameters
     ----------
     table : pandas.DataFrame
-        Per-trial measure table from ``build_measure_table``.
+        Trial table from ``build_measure_table``.
     measures : list of str or None, optional
-        Measure columns to include. If ``None``, all numeric measure columns
-        returned by ``measure_columns`` are used.
+        Measures to use. None uses every numeric measure.
     n_components : int, optional
-        Number of principal components returned in the unrotated PCA output.
+        Number of unrotated components returned. Default is 4.
     standardize : bool, optional
-        If ``True``, z-score each selected measure before PCA.
+        Rescale each measure first. Default is True.
 
     Returns
     -------
     dict
-        Dictionary with PCA and varimax outputs. Keys include ``"scores"``,
-        ``"loadings"``, ``"eigenvalues"``, ``"explained_variance"``,
-        ``"varimax_loadings"``, ``"varimax_scores"``, ``"n_rotated"``,
-        ``"measures"``, and ``"rows"``.
+        ``scores``: component scores, one row per kept trial. ``loadings``:
+        how much each measure contributes to each component.
+        ``eigenvalues`` and ``explained_variance``, a fraction from 0 to 1.
+        ``varimax_loadings`` and ``varimax_scores``: the rotated results.
+        ``n_rotated``: the number of rotated components, at least 1.
+        ``measures`` and ``rows``: the measures and rows used.
 
-    Notes
-    -----
-    The number of rotated components is selected with the Kaiser rule
-    (eigenvalue greater than 1), with at least one component retained. Varimax
-    rotation is added to the output; it does not replace the unrotated PCA scores
-    or loadings.
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> rng = np.random.default_rng(0)
+    >>> # Sixty trials from two movement styles: fast direct runs and slow,
+    >>> # curved runs. Times in seconds, speeds in cm/s.
+    >>> slow = np.repeat([0, 1], 30)
+    >>> table = pd.DataFrame({"trial": np.arange(1, 61), "error": slow,
+    ...     "rt": rng.normal(0.35 + 0.30 * slow, 0.04),
+    ...     "peak_lin_vel": rng.normal(30.0 - 12.0 * slow, 2.0),
+    ...     "t_peak_lin_vel": rng.normal(0.15 + 0.15 * slow, 0.02),
+    ...     "dev_unc_max": rng.normal(-0.02 - 0.10 * slow, 0.02),
+    ...     "head_to_chosen": rng.normal(0.8 - 0.5 * slow, 0.05)})
+    >>> from erpa.extras.dimensionality_reduction.pca_ordination import pca_ordination
+    >>> out = pca_ordination(table, ["rt", "peak_lin_vel", "t_peak_lin_vel",
+    ...                              "dev_unc_max", "head_to_chosen"], n_components=2)
+    >>> round(float(out["explained_variance"][0]), 2)     # one style axis dominates
+    0.94
+    >>> out["n_rotated"]
+    1
     """
     from sklearn.decomposition import PCA
     from sklearn.preprocessing import StandardScaler

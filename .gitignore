@@ -1,43 +1,26 @@
-# Python
 __pycache__/
 *.py[cod]
-*.pyo
-*.pyd
-*.so
-*.dylib
-
-# Distribution and packaging
-dist/
-build/
+*.nbc
+*.nbi
 *.egg-info/
-*.egg
-MANIFEST
-
-# Virtual environments
+build/
+dist/
 .venv/
 venv/
-env/
-.env/
-
-# Testing and coverage
 .pytest_cache/
 .coverage
 htmlcov/
 .tox/
-
-# Jupyter
 .ipynb_checkpoints/
-*.ipynb
-
-# Editor and OS
 .DS_Store
 Thumbs.db
 *.swp
 *.swo
 .idea/
 .vscode/
-
-# Data files (do not commit lab data)
+outputs/
+*.joblib
+*.parquet
 *.h5
 *.hdf5
 *.csv
@@ -45,14 +28,17 @@ Thumbs.db
 *.npz
 *.nc
 *.netcdf
-
-# Figures
 *.png
 *.pdf
 *.svg
 *.eps
-*.tiff
 *.tif
-
-# Logs
+*.tiff
 *.log
+# Public tutorial source data are permitted directly in data/
+!data/*.h5
+!data/*.csv
+!data/*.joblib
+!data/*.parquet
+# Public images for the tutorial in docs/
+!docs/*.png

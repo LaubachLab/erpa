@@ -2,44 +2,14 @@
 
 This module loads SLEAP pose data and behavioral CSV files, computes per-frame
 kinematic series, aligns data to task events, and builds trial dictionaries. It
-also includes helpers for video downsampling, pose cleaning, event-aligned
-velocity extraction, and trajectory resampling.
+also includes helpers for pose cleaning and figure-ready trial preparation.
 """
 
-# =============================================================================
-# BEHAVIORAL CSV FORMAT
-# =============================================================================
-# ERPA loads behavioral data from a CSV file with one row per trial.
-# Common source-column names are normalized on load with COLUMN_RENAMES.
-#
-# Required columns (raw name -> ERPA name):
-#   latency    -> rt          Reaction time: center exit to choice entry (s)
-#   presented  -> target      Port below the target stimulus (0=L, 1=R)
-#   response   -> choice      Port the animal entered (0=L, 1=R)
-#   trialtype  -> trial_type  Trial category: 0=single offer, 1=dual offer
-#                             Omit this column for detection-only sessions.
-#
-# Columns passed through without renaming:
-#   name        Animal identifier
-#   date        Session date (YYYY-MM-DD)
-#   session     Session label string
-#   sess        Session number within the animal
-#   time        Trial start time on the MedPC clock (s)
-#   sampling    Time spent at the center port before exiting (s)
-#   cue         Number of LEDs illuminated (1, 4, or 16)
-#   retrieval   Time from choice entry to reward retrieval (s)
-#   iti         Inter-trial interval (s)
-#
-# Columns computed by load_behavior_csv (not in the raw file):
-#   absolute_trial  Original row index before any filtering
-#   error           1 if target != choice, 0 if target == choice
-#
-# Additional columns may be present and are ignored unless retained below.
-# =============================================================================
+# The trial file follows one shared schema. See docs/input_formats.md.
 
 import os
-import subprocess
 import warnings
+import pathlib
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import h5py
@@ -48,8 +18,8 @@ import pandas as pd
 from scipy.interpolate import interp1d
 from scipy.signal import savgol_filter
 
-from erpa.core.config import DEFAULT_CONFIG, RigConfig
-
+from erpa.core.angular_frames import wrap
+from erpa.core.config import RIG_DEFAULTS, RigConfig
 
 Trial = Dict[str, Any]
 NodeData = Dict[str, np.ndarray]
@@ -59,8 +29,7 @@ EpochWindows = Mapping[str, Tuple[int, int]]
 
 
 class _UnsetType:
-    """Sentinel type for arguments that defer to ``RigConfig`` values.
-    """
+    """Sentinel type for arguments that defer to ``RigConfig`` values."""
 
     __slots__ = ()
 
@@ -70,44 +39,64 @@ class _UnsetType:
 # ==============================================================================
 #
 # These module constants are the package defaults. They are sourced from
-# erpa.core.config.DEFAULT_CONFIG, which is the single place they are defined.
+# erpa.core.config.RIG_DEFAULTS, the RigConfig field defaults.
 # To change them for one session, pass a RigConfig to load_session rather
 # than editing here.
 
 # Video parameters
-DEFAULT_FRAMERATE = DEFAULT_CONFIG.framerate
-REDUCED_RESOLUTION = DEFAULT_CONFIG.reduced_resolution
+DEFAULT_FRAMERATE = RIG_DEFAULTS["framerate"]
 
 # Velocity calculation parameters
-DEFAULT_SMOOTHING_WINDOW = DEFAULT_CONFIG.smoothing_window
-DEFAULT_POLYNOMIAL_ORDER = DEFAULT_CONFIG.poly_order
+DEFAULT_SMOOTHING_WINDOW = RIG_DEFAULTS["smoothing_window"]
+DEFAULT_POLYNOMIAL_ORDER = RIG_DEFAULTS["poly_order"]
 PIXEL_TO_CM_CONVERSION = 0.099930755788  # used when port scaling is unavailable
 
 # Peak detection parameters
-MIN_VELOCITY_THRESHOLD = DEFAULT_CONFIG.min_velocity_threshold
-MAX_VELOCITY_SEARCH_WINDOW = DEFAULT_CONFIG.max_velocity_search_window
-MIN_VELOCITY_SEARCH_WINDOW = DEFAULT_CONFIG.min_velocity_search_window
-MIN_REST_VELOCITY = DEFAULT_CONFIG.min_rest_velocity
-REST_VELOCITY_FRACTION = DEFAULT_CONFIG.rest_velocity_fraction
+MIN_VELOCITY_THRESHOLD = RIG_DEFAULTS["min_velocity_threshold"]
+MAX_VELOCITY_SEARCH_WINDOW = RIG_DEFAULTS["max_velocity_search_window"]
+MIN_VELOCITY_SEARCH_WINDOW = RIG_DEFAULTS["min_velocity_search_window"]
+MIN_REST_VELOCITY = RIG_DEFAULTS["min_rest_velocity"]
+REST_VELOCITY_FRACTION = RIG_DEFAULTS["rest_velocity_fraction"]
 
 # Outlier detection
-POSE_OUTLIER_THRESHOLD = DEFAULT_CONFIG.pose_outlier_threshold
-ROBUST_ZSCORE_THRESHOLD = DEFAULT_CONFIG.robust_zscore_threshold
+POSE_OUTLIER_THRESHOLD = RIG_DEFAULTS["pose_outlier_threshold"]
 
-# Behavioral column handling
 _UNSET = _UnsetType()
 
-# Normalize common column names used by behavioral exports.
-# This code block addresses column name inconsistencies in
-# some files in the Laubach Lab.
-COLUMN_RENAMES = {
-    "sample": "sampling",
-    "latency": "rt",
-    "RT": "rt",
-    "presented": "target",
-    "response": "choice",
-    "trialtype": "trial_type",
-    "itis": "iti",
+# The shared trial file. Every row is one trial; the file has no index column.
+# Times and durations are seconds on the behavior clock. target and choice code
+# 0 for left and 1 for right. Other columns pass through as trial metadata.
+BEHAVIOR_REQUIRED_COLUMNS = (
+    "animal_id",
+    "trial",
+    "time",
+    "sampling",
+    "rt",
+    "target",
+    "choice",
+    "error",
+)
+BEHAVIOR_OPTIONAL_COLUMNS = ("trial_type", "cue", "retrieval")
+_TRIAL_ARRAY_FIELDS = {
+    "idx",
+    "centroid",
+    "head_angle",
+    "lin_vel",
+    "ang_vel",
+    "nodes",
+    "t",
+    "events",
+    "event_times",
+    "quant_error",
+    "window",
+    "framerate",
+    "node_names",
+    "timestamps",
+    "frame_times",
+    "_behavior_columns",
+    "_behavior_metadata",
+    "behavior_time_s",
+    "decision_segment_valid",
 }
 
 
@@ -116,334 +105,597 @@ COLUMN_RENAMES = {
 # ==============================================================================
 def _clean_pose_outliers(
     positions: np.ndarray,
-    threshold: float = 90
-) -> np.ndarray:
-    """Replace large pose jumps with interpolated values.
+    threshold: float = 90,
+    max_iterations: int = 20,
+    require_return: bool = True,
+    return_mask: bool = False,
+):
+    """Replace isolated pose jumps with interpolated values.
 
-    Frames are flagged when a node position is more than ``threshold`` pixels from
-    an adjacent frame. Flagged samples are set to NaN and filled by interpolation.
+    A frame is flagged when the animal appears to jump more than ``threshold``
+    pixels away and then return. The return is tested directly. Frame ``i`` is
+    flagged only when the step into it and the step out of it both exceed the
+    threshold, and the two neighbouring frames sit within the threshold of each
+    other. That last condition is what separates a glitch from real movement.
+
+    The neighbour-distance condition distinguishes an isolated out-and-back
+    jump from sustained fast movement. The iteration limit bounds repeated
+    flagging and interpolation. First and last frames are not flagged when
+    ``require_return=True`` because they lack two neighbours. The optional
+    mask identifies every replaced frame.
 
     Parameters
     ----------
-    positions : np.ndarray
-        Node position array with shape ``(n_frames, 2, 1)``.
+    positions : numpy.ndarray
+        Node positions with shape ``(n_frames, 2, 1)`` or ``(n_frames, 2)``.
     threshold : float, optional
-        Maximum accepted frame-to-frame displacement in pixels.
+        Maximum accepted frame-to-frame displacement in pixels. The same value
+        bounds the distance between the two neighbours of a flagged frame.
+    max_iterations : int, optional
+        Cap on the flag-and-refill loop.
+    require_return : bool, optional
+        When ``True``, a frame is flagged only when the step into it and the
+        step out of it both exceed the threshold and its two neighbours lie
+        within the threshold of each other. With ``False``, both ends of every
+        large step are flagged.
+    return_mask : bool, optional
+        When ``True``, also return a boolean array marking the frames that
+        were replaced.
 
     Returns
     -------
     numpy.ndarray
-        Position array with flagged samples replaced by interpolated values.
+        Cleaned positions, same shape as the input.
+    numpy.ndarray
+        Only when ``return_mask`` is ``True``. Boolean array of length
+        ``n_frames`` marking replaced frames.
+
+    Notes
+    -----
+    The criterion is deliberately conservative. When the animal moves fast
+    enough that its two-frame displacement exceeds ``threshold``, no frame in
+    that stretch can satisfy the return condition, so a genuine glitch landing
+    inside a sprint can survive. Inspect trajectories for remaining finite
+    jumps. The missingness screen in ``core.pose_qc`` does not automatically
+    identify implausible coordinates when those coordinates are finite.
     """
-    Y = positions.copy()
+    Y = np.array(positions, dtype=float, copy=True)
+    shape = Y.shape
+    if Y.ndim == 3:
+        if shape[1] != 2 or shape[2] == 0:
+            raise ValueError(
+                f"positions must hold x and y on axis 1 and at least one track, got shape {shape}."
+            )
+        if shape[2] > 1:
+            # compute_session_series and calculate_velocity both use track 0.
+            # Cleaning only that track keeps the convention, but say so rather
+            # than dropping the others without a word.
+            warnings.warn(
+                f"positions has {shape[2]} tracks; only the first is cleaned. "
+                "The remaining tracks are returned unchanged.",
+                stacklevel=2,
+            )
+        xy = Y[:, :, 0].copy()
+    elif Y.ndim == 2 and shape[1] == 2:
+        xy = Y.copy()
+    else:
+        raise ValueError(
+            f"positions must have shape (n_frames, 2) or (n_frames, 2, n_tracks), got {shape}."
+        )
+    n = xy.shape[0]
+    replaced = np.zeros(n, dtype=bool)
+    converged = False
 
-    def is_far(
-        pos1: np.ndarray, pos2: np.ndarray, thresh: float
-    ) -> np.ndarray:
-        """Return whether paired positions differ by more than a threshold."""
-        return np.linalg.norm(np.subtract(pos1, pos2), axis=1) > thresh
-
-    # Iteratively find and remove outliers
-    while True:
-        # Check distance to previous and next frames
-        far_from_prev = is_far(Y[:-1], Y[1:], threshold)[1:]
-        far_from_next = is_far(Y[1:], Y[:-1], threshold)[:-1]
-
-        if not (np.any(far_from_prev) or np.any(far_from_next)):
+    for _ in range(max_iterations):
+        step = np.linalg.norm(
+            np.diff(xy, axis=0), axis=1
+        )  # step[i] = |xy[i+1] - xy[i]|
+        far = step > threshold
+        if not far.any():
+            converged = True
             break
 
-        # Find outlier indices
-        outliers_prev = set(np.where(far_from_prev)[0] + 1)
-        outliers_next = set(np.where(far_from_next)[0] + 1)
-        outliers = sorted(outliers_prev | outliers_next)
+        flagged = np.zeros(n, dtype=bool)
+        if require_return:
+            # Frame i is an outlier only when it sits far from both neighbours
+            # and those neighbours sit close to each other. The second half is
+            # the return test. Without it, sustained fast movement satisfies
+            # the criterion on every interior frame, because consecutive steps
+            # over the threshold are exactly what fast movement looks like.
+            # A NaN bridge compares False, so an unresolved gap is never
+            # flagged.
+            bridge = np.linalg.norm(xy[2:] - xy[:-2], axis=1)  # |xy[i+1] - xy[i-1]|
+            flagged[1:-1] = far[:-1] & far[1:] & (bridge <= threshold)
+        else:
+            flagged[1:] |= far
+            flagged[:-1] |= far
 
-        # Handle consecutive outliers to avoid interpolation issues
-        for i in outliers:
-            if i + 2 in outliers and i + 1 not in outliers:
-                outliers.append(i + 1)
-        outliers = sorted(set(outliers))
+        if not flagged.any():
+            converged = True
+            break
 
-        # Replace outliers with NaN and interpolate
-        for i in outliers:
-            Y[i] = [[np.nan], [np.nan]]
-        Y = _fill_missing_values(Y)
+        xy[flagged] = np.nan
+        replaced |= flagged
+        xy = _fill_missing_values(xy)
 
-    return Y
+    if max_iterations > 0 and not converged:
+        # The budget can run out on data that is already clean, and the return
+        # criterion deliberately leaves some large steps in place. Only report
+        # frames that another pass would actually have rewritten.
+        step = np.linalg.norm(np.diff(xy, axis=0), axis=1)
+        far = step > threshold
+        pending = np.zeros(n, dtype=bool)
+        if far.any():
+            if require_return:
+                bridge = np.linalg.norm(xy[2:] - xy[:-2], axis=1)
+                pending[1:-1] = far[:-1] & far[1:] & (bridge <= threshold)
+            else:
+                pending[1:] |= far
+                pending[:-1] |= far
+        if pending.any():
+            warnings.warn(
+                f"Pose cleaning stopped at max_iterations={max_iterations} with "
+                f"{int(pending.sum())} frames still flagged. The trace is not "
+                "fully cleaned; inspect it rather than assuming it is.",
+                stacklevel=2,
+            )
+
+    if Y.ndim == 3:
+        out = Y
+        out[:, :, 0] = xy
+    else:
+        out = xy
+    if return_mask:
+        return out, replaced
+    return out
+
 
 def _compute_heading_from_pair(
     left: np.ndarray,
     right: np.ndarray,
-    dist: float = 50
+    dist: float = 50,
+    sign: int = 1,
+    min_separation: float = 1.0,
 ) -> np.ndarray:
     """Compute a heading point from paired left and right nodes.
 
-    The point is placed on the line perpendicular to the left-right axis at a fixed
-    distance from the midpoint.
+    The point is placed on the line perpendicular to the left-right axis at a
+    fixed distance from the midpoint.
+
+    The perpendicular is ``(dy, -dx)``. Call :func:`solve_heading_sign` on a
+    session that has a nose node to confirm the sign convention for a given
+    rig and model.
+
+    Frames where the two nodes fall closer together than ``min_separation``
+    return NaN because their heading is not defined reliably.
 
     Parameters
     ----------
-    left : np.ndarray
-        Left node position array with shape ``(n_frames, 2, 1)`` or
-        ``(n_frames, 2)``.
-    right : np.ndarray
-        Right node position array with shape ``(n_frames, 2, 1)`` or
-        ``(n_frames, 2)``.
+    left : numpy.ndarray
+        Left node positions with shape ``(n_frames, 2, 1)`` or ``(n_frames, 2)``.
+    right : numpy.ndarray
+        Right node positions with the same shape as ``left``.
     dist : float, optional
         Distance in pixels from the midpoint to the computed heading point.
+        This does not affect the heading angle. It does affect the position of
+        the returned point, so anything that measures distance from the
+        heading point is sensitive to it.
+    sign : int, optional
+        Pass ``1`` or ``-1`` to flip the forward direction. Use
+        :func:`solve_heading_sign` to determine it rather than guessing.
+    min_separation : float, optional
+        Minimum accepted left-right separation in pixels.
 
     Returns
     -------
     numpy.ndarray
-        Computed heading-point coordinates with shape ``(n_frames, 2)``."""
-    left = left.reshape(-1, 2)
-    right = right.reshape(-1, 2)
+        Heading-point coordinates with shape ``(n_frames, 2)``. Rows are NaN
+        where the node pair was too close together to define a direction.
+    """
+    if sign not in (1, -1):
+        raise ValueError("sign must be 1 or -1.")
+    if not np.isfinite(min_separation) or min_separation <= 0:
+        raise ValueError("min_separation must be finite and positive.")
 
-    midpoint = (left+right)/2
-    direction = right-left
-    # Compute normal vectors from list of LR vectors via (-y, x)
-    normal = np.array([-1*(direction[:,1].reshape(-1,)), direction[:,0].reshape(-1,)]).T
+    left = np.asarray(left, dtype=float).reshape(-1, 2)
+    right = np.asarray(right, dtype=float).reshape(-1, 2)
+    if left.shape != right.shape:
+        raise ValueError("left and right must hold the same number of frames.")
 
-    # Normalize to unit length by grabbing magnitudes for element-wise division
-    mag = (normal[:,0]**2+normal[:,1]**2)**0.5
-    magnitudes = mag.reshape(-1, 1) * np.ones((mag.shape[0], 2))
+    midpoint = (left + right) / 2.0
+    direction = right - left
 
-    # Unit normal scaled to preference, does not affect calculations
-    unit_normal = (normal / magnitudes) * dist
+    # Rotate the left-right vector to point toward the front of the animal.
+    normal = np.stack([direction[:, 1], -direction[:, 0]], axis=1) * sign
 
-    # Projecting heading point from the midpoint of L and R keypoints
-    heading_point = midpoint + unit_normal
-    return heading_point.reshape(-1, 2)
+    magnitude = np.linalg.norm(normal, axis=1)
+    usable = np.isfinite(magnitude) & (magnitude >= min_separation)
 
-def _fill_missing_values(Y: np.ndarray, kind: str = "linear") -> np.ndarray:
+    heading_point = np.full_like(midpoint, np.nan)
+    scaled = normal[usable] / magnitude[usable, None] * dist
+    heading_point[usable] = midpoint[usable] + scaled
+    return heading_point
+
+
+def solve_heading_sign(
+    left: np.ndarray,
+    right: np.ndarray,
+    reference: np.ndarray,
+    max_reference_distance: Optional[float] = None,
+) -> Tuple[int, float, int]:
+    """Find which side of the ear line faces forward.
+
+    An ear-only pose model has no point at the front of the head. Head
+    direction is then taken perpendicular to the line from the left ear to
+    the right ear. That perpendicular can point two ways. This function
+    picks the way that agrees with a front point, usually the nose, in a
+    session where the front point was tracked. Run it once per rig and pose
+    model. Then pass the sign as ``heading_sign`` in ``RigConfig`` for
+    sessions that track only the ears.
+
+    Parameters
+    ----------
+    left, right : numpy.ndarray, shape (n_frames, 2) or (n_frames, 2, 1)
+        Positions of the left and right ear in each video frame, in pixels.
+    reference : numpy.ndarray, same shape as ``left``
+        Position of a point in front of the ears, usually the nose, in
+        pixels.
+    max_reference_distance : float or None, optional
+        Ignore frames where the front point lies more than this far from the
+        midpoint between the ears, in pixels. This drops frames where the
+        nose was tracked in the wrong place. About twice the typical
+        ear-to-nose distance works well. None keeps every frame.
+        Default is None.
+
+    Returns
+    -------
+    sign : int
+        1 or -1. Pass this value as ``heading_sign``.
+    agreement : float
+        Fraction of usable frames, from 0.5 to 1, in which the chosen sign
+        points within 90 degrees of the front point.
+    n_frames : int
+        Number of video frames used.
+
+    Raises
+    ------
+    ValueError
+        If the three inputs have different numbers of frames, or if no frame
+        has all three points tracked.
+
+    Examples
+    --------
+    The animal faces right in the image. Image y increases downward, so the
+    left ear sits above the right ear.
+
+    >>> import numpy as np
+    >>> from erpa import solve_heading_sign
+    >>> n_frames = 100
+    >>> left = np.tile([500.0, 292.0], (n_frames, 1))     # pixels
+    >>> right = np.tile([500.0, 308.0], (n_frames, 1))
+    >>> nose = np.tile([520.0, 300.0], (n_frames, 1))
+    >>> solve_heading_sign(left, right, nose)
+    (1, 1.0, 100)
+    """
+    left = np.asarray(left, dtype=float).reshape(-1, 2)
+    right = np.asarray(right, dtype=float).reshape(-1, 2)
+    reference = np.asarray(reference, dtype=float).reshape(-1, 2)
+    if left.shape != right.shape or left.shape != reference.shape:
+        raise ValueError(
+            "left, right, and reference must hold the same number of frames."
+        )
+
+    midpoint = (left + right) / 2.0
+    direction = right - left
+    forward = reference - midpoint
+
+    usable = np.isfinite(direction).all(axis=1) & np.isfinite(forward).all(axis=1)
+    usable &= (np.linalg.norm(direction, axis=1) >= 1.0) & (
+        np.linalg.norm(forward, axis=1) > 0
+    )
+    if max_reference_distance is not None:
+        usable &= np.linalg.norm(forward, axis=1) <= max_reference_distance
+    if not usable.any():
+        raise ValueError(
+            "No frames had all three nodes observed with usable, nondegenerate geometry."
+        )
+
+    normal = np.stack([direction[usable, 1], -direction[usable, 0]], axis=1)
+    agree = (normal * forward[usable]).sum(axis=1) > 0
+    fraction = float(agree.mean())
+    sign = 1 if fraction >= 0.5 else -1
+    return sign, max(fraction, 1.0 - fraction), int(usable.sum())
+
+
+def _fill_missing_values(
+    Y: np.ndarray,
+    kind: str = "linear",
+    max_gap: Optional[int] = None,
+    fill_edges: bool = True,
+    min_observations: int = 1,
+    edge_warn_fraction: Optional[float] = 0.5,
+) -> np.ndarray:
     """Fill missing values by interpolation.
 
-    Values are interpolated independently along each flattened coordinate series.
-    Leading and trailing missing values are filled with the nearest valid value.
+    Values are interpolated independently along each flattened coordinate
+    series.
+
+    The input array is copied. ``max_gap`` limits the length of missing runs
+    that can be interpolated; longer runs remain NaN.
 
     Parameters
     ----------
     Y : numpy.ndarray
-        Array containing possible NaN values. The first axis is interpreted as time.
+        Array containing possible NaN values. The first axis is time.
     kind : str, optional
         Interpolation method passed to ``scipy.interpolate.interp1d``.
+    max_gap : int or None, optional
+        Longest run of consecutive missing frames that will be filled. Longer
+        runs stay NaN. Pass ``None`` to fill every gap.
+    fill_edges : bool, optional
+        When ``True``, leading and trailing NaN are filled with the nearest
+        valid value. Set to ``False`` to leave them missing. Edge fills are
+        constant extrapolation, not measurement.
+    min_observations : int, optional
+        Minimum number of observed samples a column needs before anything is
+        filled. A column with fewer stays entirely NaN. With the default of 1,
+        a single observed frame can extend across the series as a constant,
+        subject to ``max_gap`` and ``fill_edges``.
+    edge_warn_fraction : float or None, optional
+        Warn when constant edge extrapolation covers more than this fraction of
+        a column. Pass ``None`` to disable the check. Interior interpolation is
+        bounded by real observations on both sides; edge filling is not, so it
+        is the part worth flagging.
 
     Returns
     -------
     numpy.ndarray
-        Array with the same shape as ``Y`` and missing values filled where possible.
+        New array with the same shape as ``Y``.
+
+    Notes
+    -----
+    Filled values are indistinguishable from measured ones in the returned
+    array. ``erpa.core.pose_qc`` reads the raw H5 and is the only place that
+    can tell them apart, so run it before analysis.
     """
+    if min_observations < 1:
+        raise ValueError("min_observations must be at least 1.")
+    Y = np.array(Y, dtype=float, copy=True)
     initial_shape = Y.shape
-    Y = Y.reshape((initial_shape[0], -1))
+    flat = Y.reshape((initial_shape[0], -1))
+    n = flat.shape[0]
+    edge_filled_fractions = []
 
-    for i in range(Y.shape[-1]):
-        y = Y[:, i]
+    for i in range(flat.shape[-1]):
+        y = flat[:, i]
         valid_idx = np.flatnonzero(~np.isnan(y))
-
-        if len(valid_idx) == 0:
+        if valid_idx.size < min_observations:
+            # Too little to interpolate from. Leaving the column missing is
+            # better than manufacturing a full-length trace from a few frames.
+            y[:] = np.nan
+            flat[:, i] = y
             continue
 
-        # Interpolate interior NaNs
-        f = interp1d(valid_idx, y[valid_idx], kind=kind,
-                     fill_value=np.nan, bounds_error=False)
-        nan_idx = np.flatnonzero(np.isnan(y))
-        y[nan_idx] = f(nan_idx)
+        interior = np.isnan(y).copy()
+        if max_gap is not None and interior.any():
+            # Blank out runs longer than max_gap so they are not filled.
+            padded = np.concatenate(([False], interior, [False]))
+            edges = np.diff(padded.astype(np.int8))
+            starts = np.flatnonzero(edges == 1)
+            stops = np.flatnonzero(edges == -1)
+            for a, b in zip(starts, stops):
+                if b - a > max_gap:
+                    interior[a:b] = False
 
-        # Fill remaining edge NaNs with nearest valid values
-        mask = np.isnan(y)
-        if np.any(mask):
-            y[mask] = np.interp(
-                np.flatnonzero(mask),
-                np.flatnonzero(~mask),
-                y[~mask]
+        if valid_idx.size >= 2:
+            f = interp1d(
+                valid_idx,
+                y[valid_idx],
+                kind=kind,
+                fill_value=np.nan,
+                bounds_error=False,
             )
-        Y[:, i] = y
+            target = np.flatnonzero(interior)
+            if target.size:
+                y[target] = f(target)
 
-    return Y.reshape(initial_shape)
+        if fill_edges:
+            mask = np.isnan(y)
+            # Only the leading and trailing runs, never an interior gap that
+            # max_gap deliberately left open.
+            lead = 0
+            while lead < n and mask[lead]:
+                lead += 1
+            tail = n - 1
+            while tail >= 0 and mask[tail]:
+                tail -= 1
+            if lead < n:
+                y[:lead] = y[lead]
+                y[tail + 1 :] = y[tail]
+                edge_filled_fractions.append((lead + (n - 1 - tail)) / n)
 
-def analyze_epoch_peaks(
-    epoch_velocity: np.ndarray,
-    window_before: int,
-    framerate: int = DEFAULT_FRAMERATE,
-    min_velocity: float = MIN_VELOCITY_THRESHOLD
-) -> pd.DataFrame:
-    """Compute peak measures from event-aligned velocity profiles.
+        flat[:, i] = y
 
-    Finds the maximum velocity in the full window and separate maxima before
-    and after the alignment event for each trial.
+    if edge_warn_fraction is not None and edge_filled_fractions:
+        heavy = [f for f in edge_filled_fractions if f > edge_warn_fraction]
+        if heavy:
+            warnings.warn(
+                f"{len(heavy)} of {flat.shape[-1]} coordinate series are more "
+                f"than {edge_warn_fraction:.0%} constant edge extrapolation "
+                f"(worst {max(heavy):.0%}). Those stretches are not "
+                "measurements. Screen the raw file with erpa.core.pose_qc.",
+                stacklevel=2,
+            )
 
-    Parameters
-    ----------
-    epoch_velocity : np.ndarray
-        Event-aligned velocity array with shape ``(n_trials, window_size)``.
-    window_before : int
-        Number of frames before the alignment event. This sets the event index in
-        each row.
-    framerate : int, optional
-        Video frame rate used to convert frames to seconds.
-    min_velocity : float, optional
-        Minimum velocity required for a peak measure to be reported.
+    return flat.reshape(initial_shape)
 
-    Returns
-    -------
-    pandas.DataFrame
-        Table with columns ``peak_velocity``, ``peak_frame``, ``peak_time``,
-        ``pre_event_peak``, and ``post_event_peak``. Values are NaN when no peak
-        meets ``min_velocity``."""
-    n_trials = epoch_velocity.shape[0]
 
-    results = {
-        'peak_velocity': np.full(n_trials, np.nan),
-        'peak_frame': np.full(n_trials, np.nan),
-        'peak_time': np.full(n_trials, np.nan),
-        'pre_event_peak': np.full(n_trials, np.nan),
-        'post_event_peak': np.full(n_trials, np.nan),
-    }
+def _finite_time(value: Any, name: str) -> float:
+    """Return ``value`` as a finite float or raise a ValueError naming it."""
+    if isinstance(value, (bool, np.bool_)) or value is None:
+        raise ValueError(f"{name} must be a finite number of seconds.")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number of seconds.") from exc
+    if not np.isfinite(number):
+        raise ValueError(f"{name} must be a finite number of seconds.")
+    return number
 
-    for i in range(n_trials):
-        vel = epoch_velocity[i]
-
-        if np.all(np.isnan(vel)):
-            continue
-
-        # Find overall peak
-        valid_mask = ~np.isnan(vel)
-        if not np.any(valid_mask):
-            continue
-
-        peak_idx = np.nanargmax(vel)
-        peak_val = vel[peak_idx]
-
-        if peak_val >= min_velocity:
-            results['peak_velocity'][i] = peak_val
-            results['peak_frame'][i] = peak_idx
-            results['peak_time'][i] = (peak_idx - window_before) / framerate
-
-        # Find pre-event peak (approach velocity)
-        pre_event = vel[:window_before]
-        if np.any(~np.isnan(pre_event)):
-            pre_peak = np.nanmax(pre_event)
-            if pre_peak >= min_velocity:
-                results['pre_event_peak'][i] = pre_peak
-
-        # Find post-event peak (departure velocity)
-        post_event = vel[window_before:]
-        if np.any(~np.isnan(post_event)):
-            post_peak = np.nanmax(post_event)
-            if post_peak >= min_velocity:
-                results['post_event_peak'][i] = post_peak
-
-    return pd.DataFrame(results)
-
-def average_node_velocities(
-    velocities: Sequence[np.ndarray],
-    threshold: float = 10
-) -> np.ndarray:
-    """Average velocity estimates across tracked nodes.
-
-    Compares node velocities frame by frame and excludes a value when it differs
-    from the other estimates by at least ``threshold``.
-
-    Parameters
-    ----------
-    velocities : sequence of np.ndarray
-        Velocity arrays from tracked nodes.
-    threshold : float, optional
-        Difference threshold used to identify a disagreeing node velocity.
-
-    Returns
-    -------
-    numpy.ndarray
-        Averaged velocity array. Missing values are ignored when possible.
-    """
-    velocities = [np.atleast_1d(v) for v in velocities]
-    max_len = max(len(v) for v in velocities)
-
-    result = []
-    for i in range(max_len):
-        values = [v[i] if i < len(v) else np.nan for v in velocities]
-        values = [v for v in values if not np.isnan(v)]
-
-        n = len(values)
-        if n == 0:
-            result.append(np.nan)
-        elif n == 1:
-            result.append(values[0])
-        elif n == 2:
-            a, b = values
-            # Use minimum if they differ too much (outlier rejection)
-            result.append(min(a, b) if abs(a - b) >= threshold else (a + b) / 2)
-        else:  # n == 3
-            # Check for one outlier among three values
-            diffs = [[abs(values[i] - values[j])
-                     for j in range(n) if i != j]
-                    for i in range(n)]
-            outlier_counts = [sum(d >= threshold for d in d_list)
-                            for d_list in diffs]
-
-            if outlier_counts.count(2) == 1:
-                # One node is an outlier; average the other two
-                outlier_idx = outlier_counts.index(2)
-                valid = [v for i, v in enumerate(values) if i != outlier_idx]
-                result.append(sum(valid) / len(valid))
-            else:
-                result.append(sum(values) / n)
-
-    return np.array(result)
 
 def build_trials(
     df: pd.DataFrame,
     series: SessionSeries,
     frame0_time: float,
-    pre_s: float = 0.4,
-    post_s: float = 0.8,
+    pre_s: float = 0.5,
+    post_s: float = 1.0,
     anchor: str = "center_entry",
-    t0_anchor: Optional[float] = None,
+    *,
+    sync_time_s: float,
+    drift_ppm: float = 0.0,
 ) -> List[Trial]:
-    """Build event-aligned trial dictionaries from session series.
+    """Cut a session into one trial window per behavioral trial.
 
-    Each trial window starts before center entry and ends after choice entry. The
-    ``anchor`` parameter sets time zero on the trial time axis but does not change
-    the window bounds.
+    Each trial window starts ``pre_s`` seconds before center entry and ends
+    ``post_s`` seconds after choice entry. Behavior times are converted to
+    video frames with ``frame0_time`` and ``sync_time_s``. A behavior time
+    ``T`` maps to video time
+    ``(T - sync_time_s) * (1 + drift_ppm * 1e-6) + frame0_time``.
 
     Parameters
     ----------
     df : pandas.DataFrame
-        Cleaned behavioral table.
+        Trial table, one row per trial, as returned by ``load_behavior_csv``.
+        Uses the columns ``trial``, ``time``, ``sampling``, ``rt``,
+        ``target``, ``choice``, and ``error``. Times are in seconds on the
+        behavior clock. ``retrieval``, when present, adds a reward-entry
+        event.
     series : dict
-        Output from ``compute_session_series``.
+        Whole-session pose and movement signals from
+        ``compute_session_series``.
     frame0_time : float
-        Video time of the first behavioral trial, in seconds.
+        Video time at the behavior time ``sync_time_s``, in seconds.
     pre_s : float, optional
-        Seconds included before center entry.
+        Time kept before center entry, in seconds. Default is 0.5.
     post_s : float, optional
-        Seconds included after choice entry.
+        Time kept after choice entry, in seconds. Default is 1.0.
     anchor : str, optional
-        Event used as time zero. Valid values are ``"center_entry"``,
-        ``"center_exit"``, ``"choice_entry"``, and ``"reward_entry"``.
-    t0_anchor : float or None, optional
-        Behavioral time used as the alignment origin. If ``None``, the value in
-        ``df.attrs["t0_anchor"]`` is used when present; otherwise the first row's
-        ``time`` value is used.
+        Event placed at time zero on each trial's time axis. One of
+        ``"center_entry"``, ``"center_exit"``, ``"choice_entry"``, or
+        ``"reward_entry"``. The window bounds do not change.
+        Default is ``"center_entry"``.
+    sync_time_s : float
+        Behavior-clock time, in seconds, that ``frame0_time`` refers to.
+        This is usually the center entry of one trial checked against the
+        video.
+    drift_ppm : float, optional
+        Rate difference between the behavior clock and the video clock, in
+        parts per million. A positive value moves every event later in the
+        video, more so late in the session. Estimate it with
+        ``estimate_clock_drift``. Default is 0.0.
 
     Returns
     -------
     list of dict
-        Trial dictionaries containing pose arrays, kinematic arrays, event indices,
-        event times, trial window bounds, and behavioral fields.
+        One entry per trial whose window fits in the video. Each trial contains:
+
+        * ``centroid``: body position, shape (n_frames, 2), in pixels.
+        * ``head_angle``: head direction, in radians.
+        * ``lin_vel``: centroid speed, in cm/s.
+        * ``ang_vel``: head turning rate, in radians per second.
+        * ``t``: time of each frame relative to the anchor event, in seconds.
+        * ``events``: frame number of each event within the window.
+        * ``event_times``: time of each event relative to the anchor, in
+          seconds, before rounding to a frame.
+        * ``window``: first and one-past-last video frame of the window.
+        * ``quant_error``: how far the anchor moved when rounded to a
+          frame, in seconds.
+        * The behavioral columns of ``df``, such as ``trial``, ``choice``,
+          ``target``, ``error``, ``rt``, and ``sampling``.
 
     Raises
     ------
     KeyError
-        If ``anchor`` is not a valid event name.
+        If ``anchor`` is not a known event.
+    ValueError
+        If ``frame0_time`` or ``sync_time_s`` is not finite, or if
+        ``drift_ppm`` is not finite or is -1,000,000 or less.
+
+    Warns
+    -----
+    UserWarning
+        If the size of ``drift_ppm`` exceeds 1000. Check the alignment
+        against the video before using such a large correction.
 
     Notes
     -----
-    Segment-based analyses should use windows that contain both center exit and
-    choice entry. Event-centered windows can clip one end of the movement segment.
+    Analyses of the movement from center exit to choice entry need windows
+    that contain both events. Windows centered on a single event can cut
+    off one end of the movement.
+
+    The time axis uses the exact event time, not the rounded frame. The
+    behavior clock resolves milliseconds and the video resolves one frame.
+    Using the exact time removes up to one frame of jitter. With a drift
+    correction, frame times and speeds still use the nominal frame rate.
+    Only the behavior event times are moved.
+
+    Examples
+    --------
+    Two trials. The animal holds at the center port, then runs to the side
+    port. Video time 4 s matches behavior time 10 s.
+
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from erpa import build_trials, compute_session_series
+    >>> frame = np.arange(25 * 20)                          # 20 s at 25 Hz
+    >>> x = np.interp(frame, [0, 100, 108, 120, 250, 258, 270],
+    ...               [800, 860, 860, 860, 860, 860, 860])  # pixels
+    >>> y = np.interp(frame, [0, 108, 120, 250, 258, 270],
+    ...               [350, 350, 180, 180, 350, 520])
+    >>> pose = {"leftear": np.c_[x, y - 8][:, :, None],
+    ...         "rightear": np.c_[x, y + 8][:, :, None]}
+    >>> series = compute_session_series(pose, framerate=25.0,
+    ...     posterior_nodes=("leftear", "rightear"), heading_node=None,
+    ...     pixel_to_cm=4.0 / 170.0)
+    >>> behavior = pd.DataFrame({"trial": [1, 2], "time": [10.0, 16.0],
+    ...     "sampling": 0.3, "rt": 0.5, "target": [0, 1], "choice": [0, 1],
+    ...     "error": [0, 0]})
+    >>> trials = build_trials(behavior, series, frame0_time=4.0, sync_time_s=10.0)
+    >>> len(trials)
+    2
+    >>> trials[0]["events"]
+    {'center_entry': 12, 'center_exit': 19, 'choice_entry': 32}
+    >>> trials[0]["centroid"].shape, trials[0]["t"][:3]
+    ((57, 2), array([-0.48, -0.44, -0.4 ]))
     """
     valid_anchors = ("center_entry", "center_exit", "choice_entry", "reward_entry")
     if anchor not in valid_anchors:
         raise KeyError(f"anchor '{anchor}' invalid. Choose from {valid_anchors}.")
+
+    try:
+        frame0_time = float(frame0_time)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("frame0_time must be finite.") from exc
+    if not np.isfinite(frame0_time):
+        raise ValueError("frame0_time must be finite.")
+    t0 = _finite_time(sync_time_s, "sync_time_s")
+    try:
+        drift_ppm = float(drift_ppm)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            "drift_ppm must be finite and greater than -1,000,000."
+        ) from exc
+    if not np.isfinite(drift_ppm) or drift_ppm <= -1e6:
+        raise ValueError("drift_ppm must be finite and greater than -1,000,000.")
+    if abs(drift_ppm) > 1000.0:
+        warnings.warn(
+            f"drift_ppm={drift_ppm:.0f} requests a correction far larger than "
+            "the 1000-ppm review threshold. Check the event alignment against "
+            "the video. A constant rate correction does not model a changing "
+            "frame rate within a session.",
+            stacklevel=2,
+        )
+    rate_scale = 1.0 + drift_ppm * 1e-6
 
     fps = series["framerate"]
     centroid = series["centroid"]
@@ -452,15 +704,26 @@ def build_trials(
     ang_vel = series["ang_vel"]
     nodes = series.get("nodes")
     n_frames = centroid.shape[0]
-    # Anchor pinned to the original first trial, so validity filtering upstream
-    # does not shift the frame alignment. Falls back to the first row only when
-    # no anchor was recorded.
-    if t0_anchor is None:
-        t0_anchor = df.attrs.get("t0_anchor", None)
-    t0 = t0_anchor if t0_anchor is not None else df["time"].iloc[0]
 
-    def to_frame(event_time: float) -> int:
-        return int(np.floor((event_time - t0 + frame0_time) * fps))
+    def constant_rate_map(
+        event_times: Mapping[str, float],
+    ) -> Tuple[Dict[str, int], Dict[str, float]]:
+        """Map behavior times to frames at a constant frame rate.
+
+        A nonzero ``drift_ppm`` rescales the time elapsed since ``t0``, which
+        models a video clock that runs slightly fast or slow against the
+        behavior clock. ``frame0_time`` is the video time at ``t0``.
+        With ``drift_ppm`` at zero, ``rate_scale`` is exactly 1.0 and the result
+        is bit-for-bit what this mapping produced before the option existed.
+        """
+        exact = {
+            name: (time - t0) * rate_scale + frame0_time
+            for name, time in event_times.items()
+        }
+        frames = {name: int(np.floor(value * fps)) for name, value in exact.items()}
+        return frames, exact
+
+    map_frames = constant_rate_map
 
     pre_f = int(round(pre_s * fps))
     post_f = int(round(post_s * fps))
@@ -471,25 +734,20 @@ def build_trials(
         t_center = row["time"]
         t_exit = t_center + row["sampling"]
         t_choice = t_exit + row["rt"]
-        t_reward = t_choice + row["retrieval"]
-
-        events = {
-            "center_entry": to_frame(t_center),
-            "center_exit": to_frame(t_exit),
-            "choice_entry": to_frame(t_choice),
-            "reward_entry": to_frame(t_reward),
+        event_clock = {
+            "center_entry": t_center,
+            "center_exit": t_exit,
+            "choice_entry": t_choice,
         }
+        retrieval = row.get("retrieval", np.nan)
+        if pd.notna(retrieval) and np.isfinite(retrieval) and retrieval >= 0:
+            event_clock["reward_entry"] = t_choice + retrieval
+        if anchor not in event_clock:
+            raise ValueError(f"Trial {row['trial']} has no measured {anchor} time.")
+        events, exact = map_frames(event_clock)
+        events = {name: int(value) for name, value in events.items()}
         anchor_frame = events[anchor]
-        # Continuous event times on the video clock, before frame snapping. The
-        # MedPC clock resolves near 2 ms, the video to one 40 ms frame. Anchoring
-        # the axis to the continuous anchor time removes up to one frame of
-        # quantization jitter, which sharpens event-locked registration.
-        exact = {
-            "center_entry": t_center - t0 + frame0_time,
-            "center_exit":  t_exit   - t0 + frame0_time,
-            "choice_entry": t_choice - t0 + frame0_time,
-            "reward_entry": t_reward - t0 + frame0_time,
-        }
+        # Continuous event times on the video clock, before frame snapping.
         exact_anchor = exact[anchor]
         start = events["center_entry"] - pre_f
         end = events["choice_entry"] + post_f
@@ -508,7 +766,7 @@ def build_trials(
 
         trials_td = {
             "idx": i,
-            "absolute_trial": int(row["absolute_trial"]),
+            "trial": int(row["trial"]),
             "centroid": centroid[sl].copy(),
             "head_angle": head_angle[sl].copy(),
             "lin_vel": lin_vel[sl].copy(),
@@ -524,116 +782,160 @@ def build_trials(
             "target": int(row["target"]),
             "choice": int(row["choice"]),
             "error": int(row["error"]),
-            "cue": float(row["cue"]),
+            "cue": row.get("cue", np.nan),
             "rt": float(row["rt"]),
             "sampling": float(row["sampling"]),
-            "session": str(row["session"]),
         }
-        # Retain trial type when present and non-missing.
-        if "trial_type" in row and pd.notna(row["trial_type"]):
-            trials_td["trial_type"] = int(row["trial_type"])
+        # Retain scalar metadata without allowing it to replace signal arrays.
+        collisions = set(row.index) & _TRIAL_ARRAY_FIELDS
+        if collisions:
+            raise ValueError(
+                f"Behavioral columns conflict with trial fields: {sorted(collisions)}."
+            )
+        trials_td.update(
+            {
+                name: value
+                for name, value in row.items()
+                if name not in trials_td and name != "time"
+            }
+        )
+        trials_td["behavior_time_s"] = float(row["time"])
+        trials_td["_behavior_columns"] = tuple(row.index)
+        trials_td["_behavior_metadata"] = row.to_dict()
         trials.append(trials_td)
     return trials
+
 
 def calculate_angular_measures(
     posterior_nodes: Sequence[np.ndarray],
     heading_node: Optional[np.ndarray] = None,
-    fps: int = 25
+    fps: int = 25,
+    heading_sign: int = 1,
 ) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute head direction and head turning rate from tracked body points.
 
-    """Compute head angle and angular velocity.
-
-    The heading vector is defined from the posterior-node centroid to
-    ``heading_node``. If ``heading_node`` is ``None``, the heading point is computed
-    from the line perpendicular to the ordered left-right posterior-node pair.
+    Head direction points from the middle of the posterior points to the
+    heading point. Without a heading point, it is perpendicular to the line
+    from the left point to the right point. Turning rate is computed only
+    within runs of tracked frames. It is never taken across a tracking gap.
 
     Parameters
     ----------
-    posterior_nodes : sequence of np.ndarray
-        Position arrays used to compute the posterior centroid. Each array must have
-        shape ``(n_frames, 2, 1)`` or ``(n_frames, 2)``. When ``heading_node`` is
-        ``None``, this must contain the ordered pair ``[left_node, right_node]``.
-    heading_node : np.ndarray or None, optional
-        Position array used as the head of the heading vector. If ``None``, the
-        heading point is computed from ``posterior_nodes``.
+    posterior_nodes : sequence of numpy.ndarray
+        Positions of the posterior body points, each of shape (n_frames, 2)
+        or (n_frames, 2, 1), in pixels. With ``heading_node=None`` this must
+        be the ordered pair ``[left point, right point]``.
+    heading_node : numpy.ndarray or None, optional
+        Position of the point at the front of the head, in pixels. None uses
+        the perpendicular to the ear line. Default is None.
     fps : int, optional
-        Video frame rate in frames per second.
+        Video frame rate, in frames per second (Hz). Default is 25.
+    heading_sign : int, optional
+        Which side of the ear line counts as forward, 1 or -1. Ignored when
+        ``heading_node`` is given. Default is 1.
 
     Returns
     -------
-    head_angle_wrapped : numpy.ndarray
-        Head angle in radians, wrapped to the interval ``[-pi, pi]``. Shape is
-        ``(n_frames,)``.
-    angular_velocity : np.ndarray
-        Angular velocity in radians per second. Shape is usually ``(n_frames, 1)``.
+    head_angle_wrapped : numpy.ndarray, shape (n_frames,)
+        Head direction in radians, wrapped to ``[-pi, pi]``.
+    angular_velocity : numpy.ndarray
+        Head turning rate in radians per second, usually of shape
+        (n_frames, 1). Frames without tracking are NaN.
 
-    Warns
-    -----
-    UserWarning
-        Warns when ``heading_node`` is ``None`` because the left-right node order
-        determines the forward direction.
+    Examples
+    --------
+    A head that turns at a steady 90 degrees per second, tracked by the ears
+    and the nose.
+
+    >>> import numpy as np
+    >>> from erpa.core.session import calculate_angular_measures
+    >>> fps = 25
+    >>> angle = np.deg2rad(90.0) * np.arange(25) / fps          # radians
+    >>> center = np.array([500.0, 300.0])                       # pixels
+    >>> nose = center + 20 * np.c_[np.cos(angle), np.sin(angle)]
+    >>> side = 8 * np.c_[-np.sin(angle), np.cos(angle)]
+    >>> heading, rate = calculate_angular_measures(
+    ...     [center - side, center + side], heading_node=nose, fps=fps)
+    >>> round(float(np.rad2deg(heading[-1])), 1)
+    86.4
+    >>> round(float(np.rad2deg(np.median(rate))), 1)        # degrees per second
+    90.0
     """
-    def wrap_to_pi(angles: np.ndarray) -> np.ndarray:
-        """Wrap an angle series after removing 2-pi discontinuities."""
-        angles = angles.copy()
-        angles = np.unwrap(angles).reshape(-1,1)
-        corrections = (np.round(np.diff(angles, axis=0) / (2 * np.pi)) * (2 * np.pi)).reshape(-1,1)
-        angles[1:] += np.cumsum(corrections).T.reshape(-1, 1)
-        return angles
-    dt = 1/fps
+    dt = 1 / fps
     # Heading vector: posterior landmark to ear midpoint
     posterior_centroid = (sum(posterior_nodes) / len(posterior_nodes)).reshape(-1, 2)
     if heading_node is None:
-        warnings.warn(
-            "When heading_node is None, posterior_nodes must contain two "
-            "symmetric node arrays ordered as (left_node, right_node).",
-            stacklevel=2,
+        heading_node = _compute_heading_from_pair(
+            posterior_nodes[0], posterior_nodes[1], sign=heading_sign
         )
-        heading_node = _compute_heading_from_pair(posterior_nodes[0], posterior_nodes[1])
-    heading = heading_node - posterior_centroid # shape (n_frames, 2)
+    heading_node = np.asarray(heading_node, dtype=float).reshape(-1, 2)
+    heading = heading_node - posterior_centroid  # shape (n_frames, 2)
 
     # Head angle in radians, relative to positive x-axis
     head_angle = np.arctan2(heading[:, 1], heading[:, 0])
-    head_angle_wrapped = (head_angle+ np.pi) % (2*np.pi) - np.pi
-    # Unwrap to remove 2-pi discontinuities before differencing
-    head_angle_unwrapped = np.unwrap(head_angle)
-    head_angle_pi = wrap_to_pi(head_angle_unwrapped)
-
-    # Angular velocity in radians per second
-    angular_velocity = np.gradient(head_angle_pi.T, dt, axis=-1)
-    angular_velocity = angular_velocity.T
+    head_angle_wrapped = wrap(head_angle)
+    # A missing heading must not invalidate the rest of the session. Unwrap
+    # and differentiate each contiguous finite run independently. Run edges
+    # use the existing one-sided gradient; isolated finite frames stay NaN.
+    angular_velocity = np.full((len(head_angle), 1), np.nan)
+    finite = np.isfinite(head_angle)
+    edges = np.diff(np.r_[False, finite, False].astype(np.int8))
+    starts = np.flatnonzero(edges == 1)
+    stops = np.flatnonzero(edges == -1)
+    for start, stop in zip(starts, stops):
+        if stop - start < 2:
+            continue
+        # Differentiate the unwrapped run. A second wrap pass would be a no-op:
+        # after np.unwrap every consecutive difference already lies within
+        # plus or minus pi, so the correction term is zero everywhere.
+        head_angle_unwrapped = np.unwrap(head_angle[start:stop]).reshape(-1, 1)
+        angular_velocity[start:stop] = np.gradient(
+            head_angle_unwrapped.T, dt, axis=-1
+        ).T
     return head_angle_wrapped, angular_velocity
+
 
 def calculate_velocity(
     positions: np.ndarray,
     window: int = DEFAULT_SMOOTHING_WINDOW,
-    poly_order: int = DEFAULT_POLYNOMIAL_ORDER
+    poly_order: int = DEFAULT_POLYNOMIAL_ORDER,
 ) -> np.ndarray:
-    """Compute velocity magnitude from position samples.
+    """Compute the speed of one body point, in pixels per frame.
 
-    Applies a Savitzky-Golay derivative to each spatial coordinate and returns
-    the Euclidean norm of the derivative.
+    Each coordinate is smoothed and differentiated with a Savitzky-Golay
+    filter. Speed is the length of the resulting velocity vector.
 
     Parameters
     ----------
-    positions : np.ndarray
-        Position array with shape ``(n_frames, 2, n_tracks)`` or ``(n_frames, 2)``.
-        If a track axis is present, only the first track is used.
+    positions : numpy.ndarray, shape (n_frames, 2) or (n_frames, 2, n_tracks)
+        Position of the point in each video frame, in pixels. With several
+        tracks only the first is used.
     window : int, optional
-        Savitzky-Golay window length. If an even value is given, one sample is added
-        to make it odd.
+        Length of the smoothing window, in video frames. An even value is
+        increased by one. Default is 6.
     poly_order : int, optional
-        Polynomial order for the Savitzky-Golay filter.
+        Polynomial order of the smoothing filter. Default is 3.
 
     Returns
     -------
-    numpy.ndarray
-        Velocity magnitude with shape ``(n_frames,)`` in position units per frame.
+    numpy.ndarray, shape (n_frames,)
+        Speed in pixels per frame. Multiply by the cm-per-pixel scale and by
+        the frame rate to get cm/s.
 
-    Notes
-    -----
-    Callers that need cm/s should multiply by the pixels-to-cm scale and the frame
-    rate."""
+    Examples
+    --------
+    A point that moves 4 pixels per frame. At 25 Hz and 0.0235 cm per pixel
+    that is about 2.4 cm/s.
+
+    >>> import numpy as np
+    >>> from erpa.core.session import calculate_velocity
+    >>> xy = np.c_[np.arange(30) * 4.0, np.full(30, 300.0)]      # pixels
+    >>> speed = calculate_velocity(xy)                         # pixels per frame
+    >>> round(float(np.median(speed)), 2)
+    4.0
+    >>> round(float(np.median(speed)) * 0.0235 * 25, 2)        # cm/s
+    2.35
+    """
     # Handle different input shapes
     if positions.ndim == 3:
         pos = positions[:, :, 0]  # Take first track
@@ -660,154 +962,88 @@ def calculate_velocity(
     # Return velocity magnitude
     return np.linalg.norm(velocity_components, axis=1)
 
-def compute_event_frames(
-    df: pd.DataFrame,
-    event_type: str,
-    frame0_time: float,
-    framerate: int = DEFAULT_FRAMERATE
-) -> np.ndarray:
-    """Compute video frame indices for behavioral events.
-
-    Converts behavioral timestamps to video frame indices for one event type.
-
-    Parameters
-    ----------
-    df : pandas.DataFrame
-        Behavioral table containing ``time``, ``sampling``, ``RT``, and
-        ``retrieval`` columns.
-    event_type : str
-        Event to convert. Valid values are ``"center_entry"``, ``"center_exit"``,
-        ``"choice_entry"``, and ``"reward_entry"``.
-    frame0_time : float
-        Video time, in seconds, corresponding to the first trial.
-    framerate : int, optional
-        Video frame rate in frames per second.
-
-    Returns
-    -------
-    numpy.ndarray
-        Frame indices for the requested event.
-
-    Raises
-    ------
-    ValueError
-        If ``event_type`` is not one of the valid event names.
-
-    Notes
-    -----
-    Event times are defined from the behavioral columns as follows: center entry is
-    ``time``; center exit is ``time + sampling``; choice entry is
-    ``time + sampling + RT``; reward entry is ``time + sampling + RT + retrieval``."""
-    base_time = df['time'].iloc[0]
-
-    if event_type == 'center_entry':
-        event_times = df['time']
-    elif event_type == 'center_exit':
-        event_times = df['time'] + df['sampling']
-    elif event_type == 'choice_entry':
-        event_times = df['time'] + df['sampling'] + df['RT']
-    elif event_type == 'reward_entry':
-        event_times = df['time'] + df['sampling'] + df['RT'] + df['retrieval']
-    else:
-        raise ValueError(
-            f"Unknown event_type: {event_type}. "
-            f"Valid options: 'center_entry', 'center_exit', 'choice_entry', 'reward_entry'"
-        )
-
-    frames = np.floor((event_times - base_time + frame0_time) * framerate)
-    return frames.values
-
-def compute_mean_squared_displacement(
-    trials: np.ndarray,
-    reference: np.ndarray
-) -> np.ndarray:
-    """Compute mean squared displacement from a reference trajectory.
-
-    Parameters
-    ----------
-    trials : np.ndarray
-        Trial trajectories with shape ``(n_trials, n_frames, 2)``.
-    reference : np.ndarray
-        Reference trajectory with shape ``(n_frames, 2)``.
-
-    Returns
-    -------
-    numpy.ndarray
-        Mean squared displacement for each trial, with shape ``(n_trials,)``."""
-    diffs = trials - reference[None, :, :]
-    sq_dists = np.sum(diffs**2, axis=2)
-    return np.mean(sq_dists, axis=1)
-
-def compute_robust_zscore(data: np.ndarray) -> np.ndarray:
-    """Compute robust z-scores using the median absolute deviation.
-
-    Parameters
-    ----------
-    data : np.ndarray
-        Values to transform.
-
-    Returns
-    -------
-    numpy.ndarray
-        Robust z-scores computed as ``0.6745 * (data - median) / MAD``. Returns
-        zeros when the median absolute deviation is zero."""
-    data = np.array(data)
-    median = np.median(data)
-    mad = np.median(np.abs(data - median))
-
-    if mad == 0:
-        return np.zeros_like(data, dtype=float)
-
-    return 0.6745 * (data - median) / mad
 
 def compute_session_series(
     node_data: NodeData,
     framerate: int = DEFAULT_FRAMERATE,
     smoothing_window: int = DEFAULT_SMOOTHING_WINDOW,
     poly_order: int = DEFAULT_POLYNOMIAL_ORDER,
-    posterior_nodes: Sequence[str] = ("LeftEar", "RightEar"),
-    heading_node: Optional[str] = "MidCann",
+    *,
+    posterior_nodes: Sequence[str],
+    heading_node: Optional[str],
     centroid_nodes: Optional[Sequence[str]] = None,
     pixel_to_cm: Optional[float] = None,
+    heading_sign: int = 1,
 ) -> SessionSeries:
-    """Compute per-frame pose and kinematic series.
+    """Compute whole-session position, head direction, and speed signals.
 
-    Computes centroid position, head angle, linear velocity, and angular
-    velocity for the full session.
+    The centroid is the average of the chosen body points. Speed comes from
+    the smoothed centroid and is converted to cm/s. Head direction and its
+    turning rate come from the posterior and heading points.
 
     Parameters
     ----------
     node_data : dict of str to numpy.ndarray
-        Output from ``load_sleap_data``. Each value has shape ``(n_frames, 2, 1)``.
+        Tracked body points from ``load_sleap_data``. Each array has shape
+        (n_frames, 2, 1) and contains x and y in pixels.
     framerate : int, optional
-        Video frame rate in frames per second.
+        Video frame rate, in frames per second (Hz). Default is 25.
     smoothing_window : int, optional
-        Savitzky-Golay window length for linear velocity.
+        Length of the speed smoothing window, in video frames. Default is 6.
     poly_order : int, optional
-        Polynomial order for Savitzky-Golay velocity smoothing.
-    posterior_nodes : sequence of str, optional
-        Node names used to compute the posterior centroid. If ``heading_node`` is
-        ``None``, this must be the ordered pair ``(left_node, right_node)``.
-    heading_node : str or None, optional
-        Node name used as the head of the heading vector. Pass ``None`` for data
-        with only left and right posterior nodes.
+        Polynomial order of the speed smoothing. Default is 3.
+    posterior_nodes : sequence of str
+        Names of the posterior body points. With ``heading_node=None`` this
+        must be the ordered pair ``(left point, right point)``.
+    heading_node : str or None
+        Name of the point at the front of the head. None for ear-only data.
     centroid_nodes : sequence of str or None, optional
-        Node names averaged to compute the centroid. If ``None``, all nodes are
-        averaged.
+        Body points averaged to give the centroid. None averages every point.
+        Default is None.
     pixel_to_cm : float or None, optional
-        Scale factor for converting pixels to centimeters in linear velocity. If
-        ``None``, ``PIXEL_TO_CM_CONVERSION`` is used.
+        Scale, in cm per pixel. None uses the package fallback scale.
+        Default is None.
+    heading_sign : int, optional
+        Which side of the ear line counts as forward, 1 or -1. Default is 1.
 
     Returns
     -------
     dict
-        Dictionary containing ``centroid``, ``head_angle``, ``lin_vel``,
-        ``ang_vel``, ``framerate``, ``pixel_to_cm``, ``nodes``, and ``node_names``.
+        Whole-session signals, one value per video frame:
+
+        * ``centroid``: body position, shape (n_frames, 2), in pixels.
+        * ``head_angle``: head direction, in radians.
+        * ``lin_vel``: centroid speed, in cm/s.
+        * ``ang_vel``: head turning rate, in radians per second.
+        * ``nodes``: every body point, shape (n_frames, n_points, 2), in
+          pixels. ``node_names`` gives their order.
+        * ``framerate`` in Hz and ``pixel_to_cm`` in cm per pixel.
 
     Raises
     ------
     KeyError
-        If ``heading_node`` is not ``None`` and is not present in ``node_data``."""
+        If ``heading_node`` is not one of the tracked points.
+
+    Examples
+    --------
+    Two ear points move right at 5 pixels per frame for 2 s.
+
+    >>> import numpy as np
+    >>> from erpa import compute_session_series
+    >>> x = 700.0 + 5.0 * np.arange(50)                    # pixels
+    >>> y = np.full(50, 350.0)
+    >>> pose = {"leftear": np.c_[x, y - 8][:, :, None],
+    ...         "rightear": np.c_[x, y + 8][:, :, None]}
+    >>> series = compute_session_series(pose, framerate=25,
+    ...     posterior_nodes=("leftear", "rightear"), heading_node=None,
+    ...     pixel_to_cm=0.0235)
+    >>> series["centroid"][0]
+    array([700., 350.])
+    >>> round(float(np.median(series["lin_vel"])), 2)      # cm/s
+    2.94
+    >>> series["node_names"]
+    ['leftear', 'rightear']
+    """
     names = list(node_data.keys())
     if heading_node is not None and heading_node not in names:
         raise KeyError(
@@ -831,7 +1067,9 @@ def compute_session_series(
     # Angular measures.
     post = [node_data[n][:, :, 0] for n in posterior_nodes]
     head = node_data[heading_node][:, :, 0] if heading_node is not None else None
-    head_angle, ang_vel = calculate_angular_measures(post, head, fps=framerate)
+    head_angle, ang_vel = calculate_angular_measures(
+        post, head, fps=framerate, heading_sign=heading_sign
+    )
     head_angle = np.asarray(head_angle).reshape(-1)
     ang_vel = np.asarray(ang_vel).reshape(-1)
     # Pad angular velocity to n_frames if the routine returns n-1 samples.
@@ -849,51 +1087,6 @@ def compute_session_series(
         "node_names": names,
     }
 
-def downsample_videos(
-    input_folder: str,
-    output_folder: str,
-    output_suffix: str = "_Reduced",
-    scale: Tuple[int, int] = REDUCED_RESOLUTION
-) -> None:
-    """Downsample MP4 videos with FFmpeg.
-
-    Resizes MP4 files from ``input_folder`` and writes the results to
-    ``output_folder``. Files that already contain ``output_suffix`` are skipped.
-
-    Parameters
-    ----------
-    input_folder : str
-        Folder containing input MP4 files.
-    output_folder : str
-        Folder for downsampled MP4 files. The folder is created if it does not
-        exist.
-    output_suffix : str, optional
-        Suffix added to each output file stem.
-    scale : tuple of int, optional
-        Output resolution as ``(width, height)`` in pixels.
-
-    Notes
-    -----
-    FFmpeg must be installed and available on the system path. Audio streams are
-    removed from the output files."""
-    os.makedirs(output_folder, exist_ok=True)
-
-    for filename in os.listdir(input_folder):
-        if filename.endswith(".mp4") and output_suffix not in filename:
-            input_path = os.path.join(input_folder, filename)
-            base_name = os.path.splitext(filename)[0]
-            output_filename = f"{base_name}{output_suffix}.mp4"
-            output_path = os.path.join(output_folder, output_filename)
-
-            cmd = [
-                "ffmpeg", "-y", "-i", input_path,
-                "-vf", f"scale={scale[0]}:{scale[1]}",
-                "-an",  # remove audio
-                output_path
-            ]
-
-            print(f"Processing: {filename} → {output_filename}")
-            subprocess.run(cmd, check=True)
 
 def estimate_frame0_time(
     df: pd.DataFrame,
@@ -902,39 +1095,65 @@ def estimate_frame0_time(
     coarse_step: float = 0.5,
     fine_step: float = 0.02,
     move_window_s: float = 0.3,
+    *,
+    sync_time_s: float,
 ) -> float:
-    """Estimate the video time of the first behavioral trial.
+    """Estimate the video time that matches one behavior-clock time.
 
-    Scores candidate video offsets using the velocity contrast between the
-    center-port hold period and the movement period after center exit. The estimate
-    is intended for alignment checks; determine ``frame0_time`` from the video for
-    final analyses whenever possible.
+    Candidate offsets between the two clocks are scored by how well they
+    separate stillness from movement. At the right offset the animal is
+    slow while it holds at the center port and fast just after it leaves.
+    Use the estimate to check an alignment. For final analyses, read
+    ``frame0_time`` from the video whenever possible.
 
     Parameters
     ----------
     df : pandas.DataFrame
-        Behavioral table containing ``time``, ``sampling``, and ``RT`` columns.
+        Trial table with ``time``, ``sampling``, and ``rt`` columns, in
+        seconds on the behavior clock.
     series : dict
-        Output from ``compute_session_series``.
+        Whole-session signals from ``compute_session_series``.
     search : tuple of float or None, optional
-        ``(start, stop, step)`` values for the offset scan in seconds. If ``None``,
-        a coarse scan is followed by a fine scan.
+        ``(start, stop, step)`` of the offsets to try, in seconds. None runs
+        a coarse scan and then a fine scan. Default is None.
     coarse_step : float, optional
-        Step size, in seconds, for the coarse scan when ``search`` is ``None``.
+        Step of the coarse scan, in seconds. Default is 0.5.
     fine_step : float, optional
-        Step size, in seconds, for the fine scan when ``search`` is ``None``.
+        Step of the fine scan, in seconds. Default is 0.02.
     move_window_s : float, optional
-        Length of the movement-onset window after center exit, in seconds.
+        Length of the period after center exit that should show movement,
+        in seconds. Default is 0.3.
+    sync_time_s : float
+        Behavior-clock time whose video time is estimated, in seconds.
 
     Returns
     -------
     float
-        Estimated ``frame0_time`` in seconds.
+        Estimated video time at ``sync_time_s``, in seconds.
 
-    Notes
-    -----
-    The estimate covers the video offset only and does not include
-    ``trial_offset``. Verify the result against the source video.
+    Examples
+    --------
+    Six trials in which the animal is still at the center port and moves
+    off after center exit. The true video time at behavior time 10 s is 4 s.
+
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from erpa import compute_session_series
+    >>> from erpa.core.session import estimate_frame0_time
+    >>> behavior = pd.DataFrame({"time": 10.0 + 6.0 * np.arange(6),
+    ...                          "sampling": 0.4, "rt": 0.6})
+    >>> keys, xpos = [0.0], [800.0]
+    >>> for t in behavior["time"] - 6.0:                   # video seconds
+    ...     keys += [25 * (t - 1.0), 25 * t, 25 * (t + 0.4), 25 * (t + 1.0)]
+    ...     xpos += [800.0, 860.0, 860.0, 700.0]
+    >>> x = np.interp(np.arange(25 * 45), keys, xpos)     # pixels
+    >>> pose = {"leftear": np.c_[x, np.full_like(x, 342.0)][:, :, None],
+    ...         "rightear": np.c_[x, np.full_like(x, 358.0)][:, :, None]}
+    >>> series = compute_session_series(pose, framerate=25,
+    ...     posterior_nodes=("leftear", "rightear"), heading_node=None,
+    ...     pixel_to_cm=0.0235)
+    >>> round(estimate_frame0_time(behavior, series, sync_time_s=10.0), 2)   # true value 4.0
+    4.06
     """
     fps = series["framerate"]
     sv = np.asarray(series["lin_vel"], float)
@@ -943,9 +1162,7 @@ def estimate_frame0_time(
     csum = np.concatenate([[0.0], np.nancumsum(sv)])
     move_frames = max(1, int(round(move_window_s * fps)))
 
-    t0 = df.attrs.get("t0_anchor", None)
-    if t0 is None:
-        t0 = df["time"].iloc[0]
+    t0 = _finite_time(sync_time_s, "sync_time_s")
     t_entry = (df["time"] - t0).to_numpy(float)
     t_exit = (df["time"] + df["sampling"] - t0).to_numpy(float)
     t_choice = (df["time"] + df["sampling"] + df["rt"] - t0).to_numpy(float)
@@ -961,7 +1178,7 @@ def estimate_frame0_time(
         fe = np.floor((t_entry + f0) * fps).astype(int)
         fx = np.floor((t_exit + f0) * fps).astype(int)
         fc = np.floor((t_choice + f0) * fps).astype(int)
-        fm = np.minimum(fc, fx + move_frames)   # movement-onset window
+        fm = np.minimum(fc, fx + move_frames)  # movement-onset window
         ok = (fe > 1) & (fc < n - 1) & (fx > fe) & (fm > fx)
         if ok.sum() < 5:
             return -np.inf
@@ -987,120 +1204,53 @@ def estimate_frame0_time(
     fine = scan(np.arange(lo, coarse + coarse_step, fine_step))
     return float(fine)
 
-def extract_epoch_velocities(
-    sleap_file: str,
-    behavioral_csv: str,
-    frame0_time: float,
-    trial_offset: int = 0,
-    smoothing_window: int = DEFAULT_SMOOTHING_WINDOW,
-    poly_order: int = DEFAULT_POLYNOMIAL_ORDER,
-    framerate: int = DEFAULT_FRAMERATE,
-    epochs: Optional[EpochWindows] = None
-) -> Tuple[Dict[str, np.ndarray], pd.DataFrame]:
-    """Extract velocity profiles for multiple task epochs.
-
-    Loads pose and behavioral data, computes full-session velocity from the
-    first tracked node, and extracts event-aligned windows.
-
-    Parameters
-    ----------
-    sleap_file : str
-        Path to a SLEAP ``.analysis.h5`` file.
-    behavioral_csv : str
-        Path to a behavioral CSV file containing ``time``, ``sampling``, ``RT``, and
-        ``retrieval`` columns.
-    frame0_time : float
-        Video time, in seconds, corresponding to the first trial.
-    trial_offset : int, optional
-        Number of leading behavioral rows to skip.
-    smoothing_window : int, optional
-        Savitzky-Golay window length for velocity calculation.
-    poly_order : int, optional
-        Polynomial order for the Savitzky-Golay filter.
-    framerate : int, optional
-        Video frame rate in frames per second.
-    epochs : dict or None, optional
-        Mapping from epoch name to ``(window_before, window_after)`` in frames. If
-        ``None``, default windows are used for center entry, center exit, choice
-        entry, and reward entry.
-
-    Returns
-    -------
-    epoch_velocities : dict of str to numpy.ndarray
-        Mapping from epoch name to velocity array with shape
-        ``(n_trials, window_before + window_after)``.
-    df : pandas.DataFrame
-        Behavioral table after ``trial_offset`` is applied.
-
-    Notes
-    -----
-    Velocity is scaled with ``PIXEL_TO_CM_CONVERSION``. This helper does not derive a
-    per-session scale from detected ports."""
-    # Default epoch windows (in frames at 25fps)
-    # Tuned for typical movement durations in the task
-    if epochs is None:
-        epochs = {
-            'center_entry': (38, 25),   # 1.5s before (approach), 1s after (sampling)
-            'center_exit': (13, 38),    # 0.5 s before, 1.5 s after
-            'choice_entry': (25, 25),   # 1s before (choice approach), 1s after (exit to reward)
-            'reward_entry': (38, 13),   # 1.5s before (travel from choice), 0.5s after (at reward)
-        }
-
-    # Load pose data and compute session-wide velocity
-    node_data = load_sleap_data(sleap_file)
-    primary_node = list(node_data.values())[0]  # Use first node (typically cannula)
-
-    try:
-        session_velocity = calculate_velocity(primary_node[:, :, 0], smoothing_window, poly_order)
-    except ValueError:
-        session_velocity = calculate_velocity(primary_node[:, :, 0], smoothing_window, 2)
-
-    # Convert to cm/s
-    session_velocity = session_velocity * PIXEL_TO_CM_CONVERSION * framerate
-
-    # Load behavioral data
-    df = pd.read_csv(behavioral_csv, index_col=0)
-    df = df.iloc[trial_offset:].reset_index(drop=True)
-
-    # Extract velocity for each epoch
-    epoch_velocities = {}
-    for epoch_name, (window_before, window_after) in epochs.items():
-        event_frames = compute_event_frames(df, epoch_name, frame0_time, framerate)
-        epoch_velocities[epoch_name] = get_event_aligned_velocity(
-            session_velocity, event_frames, window_before, window_after
-        )
-
-    return epoch_velocities, df
 
 def find_peak_velocity(
     velocity: np.ndarray,
     search_start: int = 0,
     min_velocity: float = MIN_VELOCITY_THRESHOLD,
-    max_search_frames: int = MAX_VELOCITY_SEARCH_WINDOW
+    max_search_frames: int = MAX_VELOCITY_SEARCH_WINDOW,
 ) -> Tuple[Optional[float], Optional[int]]:
-    """Find the first local velocity maximum after a start frame.
+    """Find the first speed peak after a given frame.
 
-    Searches forward from ``search_start`` for the first local maximum above
-    ``min_velocity`` within ``max_search_frames``.
+    The search moves forward from ``search_start`` and stops at the first
+    local maximum faster than ``min_velocity``.
 
     Parameters
     ----------
-    velocity : np.ndarray
-        Velocity time series for one trial.
+    velocity : numpy.ndarray
+        Speed in each frame of one trial, usually in cm/s.
     search_start : int, optional
-        Frame index where the search begins. Passing the center-exit frame excludes
-        peaks before the choice movement.
+        Frame where the search begins. Use the center-exit frame to skip
+        movement before the choice run. Default is 0.
     min_velocity : float, optional
-        Minimum velocity required for a local maximum to count as a peak.
+        Slowest peak that counts, in the units of ``velocity``. Default is
+        9.0, meant for cm/s.
     max_search_frames : int, optional
-        Maximum number of frames searched after ``search_start``.
+        Number of video frames searched after ``search_start``.
+        Default is 30.
 
     Returns
     -------
     peak_velocity : float or None
-        Peak velocity value, or ``None`` if no peak is found.
+        Speed at the peak, in the units of ``velocity``. None if no peak is
+        found.
     peak_index : int or None
-        Frame index of the peak, or ``None`` if no peak is found."""
+        Frame of the peak within the trial. None if no peak is found.
+
+    Examples
+    --------
+    A speed profile in cm/s with a small bump before center exit and the
+    choice run after it.
+
+    >>> import numpy as np
+    >>> from erpa.core.session import find_peak_velocity
+    >>> speed = np.array([2, 12, 3, 1, 1, 5, 14, 30, 22, 8, 3], dtype=float)
+    >>> find_peak_velocity(speed, search_start=4)
+    (30.0, 7)
+    >>> find_peak_velocity(speed, search_start=4, min_velocity=40.0)
+    (None, None)
+    """
     if velocity.size == 0:
         return None, None
 
@@ -1108,11 +1258,14 @@ def find_peak_velocity(
     search_end = min(len(velocity) - 1, search_start + max_search_frames)
 
     for i in range(search_start, search_end):
-        if (velocity[i - 1] < velocity[i] > velocity[i + 1] and
-                velocity[i] > min_velocity):
+        if (
+            velocity[i - 1] < velocity[i] > velocity[i + 1]
+            and velocity[i] > min_velocity
+        ):
             return float(velocity[i]), i
 
     return None, None
+
 
 def find_velocity_minimum(
     velocity: np.ndarray,
@@ -1121,39 +1274,53 @@ def find_velocity_minimum(
     max_search_frames: int = MIN_VELOCITY_SEARCH_WINDOW,
     rest_fraction: float = REST_VELOCITY_FRACTION,
 ) -> int:
-    """Find a local velocity minimum near the start of a trial.
+    """Find the frame where the animal is most at rest before its main movement.
 
-    Searches the first ``max_search_frames`` for local minima below the selected
-    floor. When ``peak_index`` is provided, the last qualifying minimum before the
-    peak is preferred.
+    Local speed minima near the start of the trial are candidates. A
+    minimum counts only if it is slower than a rest threshold. With a known
+    peak, the threshold is ``rest_fraction`` times the peak speed, and the
+    last qualifying minimum before the peak is returned. Without a peak, the
+    threshold is ``min_velocity`` and the first qualifying minimum is
+    returned.
 
     Parameters
     ----------
-    velocity : np.ndarray
-        Velocity time series for one trial.
+    velocity : numpy.ndarray
+        Speed in each frame of one trial, usually in cm/s.
     peak_index : int or None, optional
-        Peak frame index used to select a preceding minimum.
+        Frame of the main speed peak. Default is None.
     min_velocity : float, optional
-        Maximum velocity for a local minimum to qualify.
+        Rest threshold used when no peak is given, in the units of
+        ``velocity``. Default is 6.0, meant for cm/s.
     max_search_frames : int, optional
-        Maximum number of frames searched from the start of the trial.
+        Number of video frames searched from the start of the trial.
+        Default is 15.
     rest_fraction : float, optional
-        Fraction of the peak velocity used as the rest floor when ``peak_index``
-        is given. The absolute ``min_velocity`` floor is used when no peak is
-        given.
+        Rest threshold as a fraction of the peak speed, from 0 to 1.
+        Default is 0.2.
 
     Returns
     -------
     int
-        Frame index of the selected local minimum. Returns 0 when no qualifying
-        minimum is found."""
+        Frame of the selected minimum within the trial. 0 if no minimum
+        qualifies.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from erpa.core.session import find_velocity_minimum
+    >>> speed = np.array([4, 2, 5, 3, 1, 5, 14, 30, 22, 8], dtype=float)  # cm/s
+    >>> find_velocity_minimum(speed, peak_index=7)
+    4
+    >>> find_velocity_minimum(speed)
+    1
+    """
     search_end = min(len(velocity) - 2, max_search_frames)
 
     # Rest floor relative to the trial's own peak when a peak is given, so the
     # test is scale-free across sessions and boxes rather than tied to the
     # absolute cm scale. The absolute min_velocity floor is the fallback when no
-    # peak is supplied. The 0.2 default approximates the prior 6 cm/s floor at a
-    # typical peak speed.
+    # peak is supplied.
     if peak_index is not None and 0 <= peak_index < len(velocity):
         floor = rest_fraction * float(velocity[peak_index])
     else:
@@ -1162,8 +1329,7 @@ def find_velocity_minimum(
     # Find local minima below the floor
     minima = []
     for i in range(1, search_end):
-        if (velocity[i-1] > velocity[i] < velocity[i+1] and
-            velocity[i] < floor):
+        if velocity[i - 1] > velocity[i] < velocity[i + 1] and velocity[i] < floor:
             minima.append(i)
 
     if not minima:
@@ -1177,215 +1343,506 @@ def find_velocity_minimum(
 
     return minima[0] if minima else 0
 
-def get_event_aligned_velocity(
-    session_velocity: np.ndarray,
-    event_frames: np.ndarray,
-    window_before: int = 25,
-    window_after: int = 25
-) -> np.ndarray:
-    """Extract velocity windows aligned to event frames.
 
-    Each output row contains a fixed-length segment from ``session_velocity`` around
-    one event. Values outside the session bounds are filled with NaN.
+def _trial_list(trials: np.ndarray, mask: np.ndarray, limit: int = 5) -> str:
+    """Name up to ``limit`` trials selected by ``mask`` for an error message."""
+    picked = [int(t) for t in np.asarray(trials)[np.asarray(mask, bool)]]
+    more = f" and {len(picked) - limit} more" if len(picked) > limit else ""
+    return ", ".join(str(t) for t in picked[:limit]) + more
 
-    Parameters
-    ----------
-    session_velocity : np.ndarray
-        Full-session velocity array.
-    event_frames : np.ndarray
-        Video frame indices for alignment events.
-    window_before : int, optional
-        Number of frames before the event frame.
-    window_after : int, optional
-        Number of frames from the event frame through the end of the extracted
-        window.
-
-    Returns
-    -------
-    numpy.ndarray
-        Array with shape ``(n_events, window_before + window_after)``. The event
-        frame is placed at index ``window_before`` when it lies inside the session."""
-    n_events = len(event_frames)
-    window_size = window_before + window_after
-    aligned = np.full((n_events, window_size), np.nan)
-
-    for i, frame in enumerate(event_frames):
-        frame = int(frame)
-        start = frame - window_before
-        end = frame + window_after
-
-        # Calculate valid range within session bounds
-        valid_start = max(0, start)
-        valid_end = min(len(session_velocity), end)
-
-        if valid_start >= valid_end:
-            continue  # Event is completely outside session
-
-        # Extract the valid segment
-        segment = session_velocity[valid_start:valid_end]
-
-        # Calculate offset for placing segment in output array
-        output_start = valid_start - start  # How many frames we missed at the beginning
-        aligned[i, output_start:output_start + len(segment)] = segment
-
-    return aligned
 
 def load_behavior_csv(
     behavioral_csv: str,
-    trial_offset: int = 0,
-    valid_pct: float = 95.0,
+    *,
+    has_sampling: bool = True,
+    animal_id: Optional[str] = None,
+    drop_bad_trials: bool = False,
+    renumber_trials: bool = False,
+    write_trial_log: bool = True,
+    log_csv: Optional[str] = None,
 ) -> pd.DataFrame:
-    """Load and clean a behavioral CSV file.
+    """Read and check one session's trial file.
 
-    Normalizes task column names, computes the error indicator, and filters
-    invalid trials.
+    The file has one row per trial and no index column. The required
+    columns are ``animal_id``, ``trial``, ``time``, ``sampling``, ``rt``,
+    ``target``, ``choice``, and ``error``. The columns ``trial_type``,
+    ``cue``, and ``retrieval`` are optional. Any other column is kept as
+    trial information, for example a treatment label. docs/input_formats.md
+    describes every column.
+
+    By default, the function checks all rules, prints a summary of any
+    problematic trials by condition, and stops if issues are found. Set
+    ``drop_bad_trials=True`` to remove flagged trials and continue, and
+    ``renumber_trials=True`` to overwrite ``trial`` with consecutive
+    numbers (1..N). When trials are dropped or renumbered, a sidecar log
+    file (``<stem>_trial_log.csv``) is written next to the input file
+    unless ``write_trial_log=False``.
 
     Parameters
     ----------
-    behavioral_csv : str
-        Path to the behavioral CSV file.
-    trial_offset : int, optional
-        Number of leading trials to drop before validity filtering.
-    valid_pct : float, optional
-        Upper percentile cutoff for ``sampling`` and ``rt``. Trials above either
-        cutoff are removed.
+    behavioral_csv : str or path
+        Path to the trial file. Times are in seconds on the behavior clock.
+        ``time`` is center entry. ``sampling`` runs from center entry to
+        center exit. ``rt`` runs from center exit to choice entry.
+        ``target`` and ``choice`` are 0 for left and 1 for right.
+    has_sampling : bool, optional
+        Set to False for a task with no sampling period. ``time`` then marks
+        center exit, and ``sampling`` is set to zero. Default is True.
+    animal_id : str or None, optional
+        Expected animal. When given, the file's ``animal_id`` must match it.
+        Default is None.
+    drop_bad_trials : bool, optional
+        If True, drop trials that fail row-level checks instead of stopping.
+        Default is False.
+    renumber_trials : bool, optional
+        If True, overwrite the ``trial`` column with consecutive integers
+        starting at 1. Default is False.
+    write_trial_log : bool, optional
+        If True, write a CSV mapping ``original_trial`` to ``revised_trial``
+        and ``reason`` whenever trials are dropped or renumbered. Default is
+        True.
+    log_csv : str, path, or None, optional
+        Custom path for the trial log CSV. When None, defaults to
+        ``<behavioral_csv_stem>_trial_log.csv`` in the same folder.
 
     Returns
     -------
     pandas.DataFrame
-        Cleaned behavioral table with one row per kept trial. Columns are:
-        ``name``, ``date``, ``session``, ``sess``, ``trial_type``, ``sampling``,
-        ``rt``, ``cue``, ``target``, ``choice``, ``retrieval``, ``iti``,
-        ``absolute_trial``, and ``error``.
+        The checked table, one row per trial in file order. ``trial``,
+        ``target``, ``choice``, and ``error`` are whole numbers. Times are in
+        seconds. ``animal_id`` is text, so ``"001"`` stays distinct from
+        ``"1"``.
 
-    Notes
-    -----
-    ``error`` is computed as ``target != choice``: 1 for an error, 0 for a
-    correct trial. This definition applies to both single-offer and dual-offer
-    trials. Alignment uses timestamps from retained trials and the original first
-    trial time stored in ``df.attrs["t0_anchor"]``.
+    Raises
+    ------
+    ValueError
+        If file-level structure is invalid, ``trial`` numbers are corrupt,
+        or trial-level checks fail while ``drop_bad_trials=False``.
+
+    Examples
+    --------
+    >>> import pathlib, tempfile
+    >>> import pandas as pd
+    >>> from erpa import load_behavior_csv
+    >>> path = pathlib.Path(tempfile.mkdtemp()) / "R01_trials.csv"
+    >>> pd.DataFrame({"animal_id": "001", "trial": [1, 2, 3],
+    ...     "time": [10.0, 16.0, 22.0], "sampling": [0.31, 0.28, 0.35],
+    ...     "rt": [0.52, 0.47, 0.61], "target": [0, 1, 1],
+    ...     "choice": [0, 1, 0], "error": [0, 0, 1]}).to_csv(path, index=False)
+    >>> trials = load_behavior_csv(path, animal_id="001")
+    >>> trials[["animal_id", "trial", "time", "choice", "error"]]
+      animal_id  trial  time  choice  error
+    0       001      1  10.0       0      0
+    1       001      2  16.0       1      0
+    2       001      3  22.0       0      1
+
+    Drop a bad trial and renumber the remaining trials:
+
+    >>> bad = pd.read_csv(path, dtype={"animal_id": str})
+    >>> bad.loc[1, "rt"] = -0.2
+    >>> bad.to_csv(path, index=False)
+    >>> clean = load_behavior_csv(
+    ...     path, drop_bad_trials=True, renumber_trials=True, write_trial_log=False
+    ... )
+    Found 1 problematic trial(s) in R01_trials.csv:
+      - rt missing, not finite, or < 0: 2
+    All problematic trials: [2]
+    >>> clean["trial"].tolist()
+    [1, 2]
     """
-    df = pd.read_csv(behavioral_csv, index_col=0)
-    df = df.rename(columns=COLUMN_RENAMES)
-    # Drop duplicate column names that arise when a file contains both the
-    # original name (e.g. latency) and the target name (e.g. rt). Keep the
-    # first occurrence, which is the renamed canonical column.
-    df = df.loc[:, ~df.columns.duplicated(keep="first")]
-    # Retain the source-row index before slicing or filtering. This value supports
-    # traceability and sequential analyses but does not affect alignment.
-    df["absolute_trial"] = np.asarray(df.index)
-    df = df.iloc[trial_offset:].reset_index(drop=True)
+    if not isinstance(has_sampling, (bool, np.bool_)):
+        raise ValueError("has_sampling must be True or False.")
+    from erpa._identity import read_identity_csv
 
-    # Store the first trial time before validity filtering. ``frame0_time`` is
-    # calibrated to this trial, so filtering must not shift the alignment anchor.
-    t0_anchor = float(df["time"].iloc[0]) if len(df) else None
+    csv_path = pathlib.Path(behavioral_csv)
+    df = read_identity_csv(csv_path, index_col=None)
 
-    # Count before any validity drop, so the dropped-trial summary is complete.
-    n0 = len(df)
-
-    # Drop trials with missing target, choice, or trial_type. An aborted trial
-    # can leave these blank, and the int casts in build_trials would fail.
-    df = df[df["target"].notna() & df["choice"].notna()]
-    if "trial_type" in df.columns:
-        df = df[df["trial_type"].notna()]
-    df = df.reset_index(drop=True)
-
-    # error is 1 when target and choice differ, 0 when they match.
-    # This definition is correct for both single-offer and dual-offer trials.
-    df["error"] = (df["target"].astype(int) != df["choice"].astype(int)).astype(int)
-
-    # Validity filters.
-    df = df[df["sampling"] >= 0]                        # negative = MedPC artifact
-    if len(df):
-        samp_hi = np.nanpercentile(df["sampling"], valid_pct)
-        rt_hi = np.nanpercentile(df["rt"], valid_pct)
-        df = df[(df["sampling"] <= samp_hi) & (df["rt"] <= rt_hi)]
-    df = df.reset_index(drop=True)
-    df.attrs["t0_anchor"] = t0_anchor
-    n_drop = n0 - len(df)
-    if n_drop:
-        print(
-            f"load_behavior_csv dropped {n_drop} of {n0} trials with a missing "
-            f"outcome, negative sampling, or sampling/rt above the "
-            f"{valid_pct:.0f}th percentile."
+    # --- File-level checks (must stop immediately) ---
+    unnamed = [str(c) for c in df.columns if str(c).startswith("Unnamed:")]
+    if unnamed:
+        raise ValueError(
+            "The trial file has an unnamed column, usually a saved row index. "
+            "Write it with index=False."
+        )
+    if df.columns.duplicated().any():
+        repeated = sorted(set(df.columns[df.columns.duplicated()]))
+        raise ValueError(f"The trial file repeats column names: {repeated}.")
+    if df.empty:
+        raise ValueError("The trial file has no rows.")
+    if not has_sampling:
+        if "sampling" in df:
+            sample = pd.to_numeric(df["sampling"], errors="coerce")
+            if not sample.eq(0).all():
+                raise ValueError(
+                    "has_sampling=False requires sampling to be absent or zero on every trial."
+                )
+        df["sampling"] = 0.0
+    missing = [c for c in BEHAVIOR_REQUIRED_COLUMNS if c not in df]
+    if missing:
+        raise ValueError(
+            f"The trial file is missing required columns: {missing}. See docs/input_formats.md."
+        )
+    collisions = set(df) & _TRIAL_ARRAY_FIELDS
+    if collisions:
+        raise ValueError(
+            f"Trial-file columns conflict with computed trial fields: {sorted(collisions)}."
         )
 
-    # Return only the columns needed for ERPA analysis.
-    keep = ["name", "date", "session", "sess", "time", "trial_type", "sampling",
-            "rt", "cue", "target", "choice", "retrieval", "iti",
-            "absolute_trial", "error"]
-    keep = [c for c in keep if c in df.columns]
-    return df[keep]
+    # --- Trial number integrity (must stop immediately if corrupt) ---
+    rows = np.arange(1, len(df) + 1)
+    trial_raw = pd.to_numeric(df["trial"], errors="coerce").to_numpy(float)
+    bad_trial = ~np.isfinite(trial_raw) | (trial_raw != np.floor(trial_raw))
+    if bad_trial.any():
+        raise ValueError(
+            f"trial must hold integers; data rows {_trial_list(rows, bad_trial)} do not."
+        )
+    values, counts = np.unique(trial_raw, return_counts=True)
+    if (counts > 1).any():
+        raise ValueError(
+            f"trial numbers must be unique; repeated: {_trial_list(values, counts > 1)}."
+        )
+    trial = trial_raw.astype(np.int64)
+    df["trial"] = trial
+
+    # --- Pass 1: Single-row checks (collect all issues) ---
+    n_rows = len(df)
+    issues: dict[str, np.ndarray] = {}
+    parsed: dict[str, np.ndarray] = {}
+
+    def record(label: str, mask: np.ndarray) -> None:
+        if mask.any():
+            issues[label] = mask
+
+    animals = df["animal_id"]
+    blank_animal = animals.isna() | animals.astype(str).str.strip().eq("")
+    record("animal_id missing", blank_animal.to_numpy(bool))
+
+    animal_str = animals.astype(str)
+    valid_animals = sorted(animal_str[~blank_animal].unique())
+    if animal_id is not None:
+        mismatch = (~blank_animal) & (animal_str != str(animal_id))
+        if mismatch.all():
+            raise ValueError(
+                f"The trial file is for animal {valid_animals}, not {str(animal_id)!r}."
+            )
+        record(f"animal_id != {str(animal_id)!r}", mismatch.to_numpy(bool))
+    elif len(valid_animals) > 1:
+        raise ValueError(
+            f"A trial file holds one animal; this one names {valid_animals}."
+        )
+
+    def parse_numeric(column: str) -> np.ndarray:
+        vals = pd.to_numeric(df[column], errors="coerce")
+        non_num = (vals.isna() & df[column].notna()).to_numpy(bool)
+        record(f"{column} not numeric", non_num)
+        return vals.to_numpy(float)
+
+    time = parse_numeric("time")
+    record("time missing or not finite", ~np.isfinite(time))
+    parsed["time"] = time
+
+    for column in ("sampling", "rt"):
+        vals = parse_numeric(column)
+        record(f"{column} missing, not finite, or < 0", ~np.isfinite(vals) | (vals < 0))
+        parsed[column] = vals
+
+    for column in ("target", "choice", "error"):
+        vals = parse_numeric(column)
+        record(f"{column} not 0 or 1", ~np.isin(vals, (0.0, 1.0)))
+        parsed[column] = vals
+
+    if "retrieval" in df:
+        vals = parse_numeric("retrieval")
+        record("retrieval infinite or < 0", np.isinf(vals) | (vals < 0))
+        parsed["retrieval"] = vals
+
+    # --- Pass 2: Cascading time monotonicity check on surviving rows ---
+    pass1_bad = np.zeros(n_rows, dtype=bool)
+    for mask in issues.values():
+        pass1_bad |= mask
+
+    surviving_idx = np.flatnonzero(~pass1_bad)
+    if len(surviving_idx) > 1:
+        non_increasing_rel = np.r_[False, np.diff(time[surviving_idx]) <= 0]
+        if non_increasing_rel.any():
+            time_order_bad = np.zeros(n_rows, dtype=bool)
+            time_order_bad[surviving_idx[non_increasing_rel]] = True
+            record("time not increasing", time_order_bad)
+
+    # --- Combine and report all trial-level issues ---
+    all_bad = np.zeros(n_rows, dtype=bool)
+    for mask in issues.values():
+        all_bad |= mask
+
+    if all_bad.any():
+        bad_trials = trial[all_bad].tolist()
+        lines = [f"Found {len(bad_trials)} problematic trial(s) in {csv_path.name}:"]
+        for label, mask in issues.items():
+            lines.append(f"  - {label}: {_trial_list(trial, mask)}")
+        lines.append(f"All problematic trials: {bad_trials}")
+        report = "\n".join(lines)
+        print(report)
+
+        if not drop_bad_trials:
+            raise ValueError(
+                f"{len(bad_trials)} problematic trial(s) found. Review the report above, "
+                "fix the file manually, or rerun with drop_bad_trials=True."
+            )
+
+    # --- Apply parsed values and optional drop / renumber ---
+    keep = ~all_bad
+    if not keep.any():
+        raise ValueError("No valid trials remain after dropping problematic rows.")
+
+    original_trials = trial.copy()
+    df = df.loc[keep].copy()
+    df["animal_id"] = animal_str.loc[keep].to_numpy()
+    df["time"] = parsed["time"][keep]
+    for column in ("sampling", "rt"):
+        df[column] = parsed[column][keep]
+    for column in ("target", "choice", "error"):
+        df[column] = parsed[column][keep].astype(np.int64)
+    if "retrieval" in df:
+        df["retrieval"] = parsed["retrieval"][keep]
+
+    df = df.reset_index(drop=True)
+
+    was_dropped = bool(all_bad.any())
+    was_renumbered = False
+    if renumber_trials:
+        new_trials = np.arange(1, len(df) + 1, dtype=np.int64)
+        was_renumbered = not np.array_equal(df["trial"].to_numpy(), new_trials)
+        df["trial"] = new_trials
+
+    # --- Write sidecar log only when trials were dropped or renumbered ---
+    if was_dropped or was_renumbered:
+        revised_map = dict(zip(original_trials[keep], df["trial"].to_numpy()))
+        log_rows = []
+        for idx, orig_t in enumerate(original_trials):
+            if keep[idx]:
+                log_rows.append(
+                    {
+                        "original_trial": int(orig_t),
+                        "revised_trial": int(revised_map[orig_t]),
+                        "reason": "",
+                    }
+                )
+            else:
+                reasons = [label for label, mask in issues.items() if mask[idx]]
+                log_rows.append(
+                    {
+                        "original_trial": int(orig_t),
+                        "revised_trial": "",
+                        "reason": "; ".join(reasons),
+                    }
+                )
+
+        if write_trial_log:
+            out_log = (
+                pathlib.Path(log_csv)
+                if log_csv is not None
+                else csv_path.with_name(f"{csv_path.stem}_trial_log.csv")
+            )
+            pd.DataFrame(log_rows).to_csv(out_log, index=False)
+            # Comment out the line below to silence the trial-log notification.
+            print(
+                f"load_behavior_csv: dropped {int(all_bad.sum())} trial(s), "
+                f"renumbered={was_renumbered}; wrote trial log to {out_log}"
+            )
+
+    df.attrs["behavior_config"] = dict(
+        has_sampling=bool(has_sampling),
+        dropped_trials=original_trials[all_bad].tolist(),
+        renumbered=was_renumbered,
+    )
+    return df
 
 
 def load_session(
     sleap_file: str,
     behavioral_csv: str,
     frame0_time: Optional[float] = None,
-    trial_offset: int = 0,
     config: Optional[RigConfig] = None,
     pre_s: Union[float, _UnsetType] = _UNSET,
     post_s: Union[float, _UnsetType] = _UNSET,
     posterior_nodes: Union[Sequence[str], _UnsetType] = _UNSET,
     heading_node: Union[str, None, _UnsetType] = _UNSET,
     centroid_nodes: Union[Sequence[str], None, _UnsetType] = _UNSET,
+    *,
+    sync_time_s: float,
+    ports_record: Optional[Mapping[str, Any]] = None,
+    port_reference_h5: Optional[str] = None,
+    port_nodes: Optional[Mapping[str, Sequence[str]]] = None,
+    drift_ppm: float = 0.0,
+    has_sampling: bool = True,
+    animal_id: Optional[str] = None,
+    drop_bad_trials: bool = False,
+    renumber_trials: bool = False,
+    write_trial_log: bool = True,
+    log_csv: Optional[str] = None,
 ) -> Tuple[List[Trial], pd.DataFrame, SessionSeries, Ports, float]:
-    """Load pose and behavior data for one ERPA session.
+    """Load the pose and behavior of one session and cut it into trials.
 
-    Loads SLEAP and behavioral data, computes session-level pose and kinematic
-    series, builds trial dictionaries, estimates port locations, and recalculates
-    velocity with a port-derived scale when both choice ports are available.
+    This is the main entry point for one recording. It reads the tracked
+    body points, reads and checks the trial file, computes whole-session
+    signals, and cuts one window per trial. Port positions come from a
+    measured source when one is given. ``port_reference_h5`` reads tracked
+    port landmarks. ``ports_record`` uses positions saved earlier. With
+    neither, the ports are estimated from where the animal was at center
+    entry and choice entry. Measured ports are preferred.
+
+    The cm-per-pixel scale comes from the distance between the two choice
+    ports and ``port_spacing_cm`` in the rig settings.
 
     Parameters
     ----------
-    sleap_file : str
-        Path to a SLEAP ``.analysis.h5`` file.
-    behavioral_csv : str
-        Path to the behavioral CSV file.
-    frame0_time : float or None, optional
-        Video time of the first behavioral trial, in seconds. This value is
-        required; passing ``None`` raises ``ValueError``.
-    trial_offset : int, optional
-        Number of leading behavioral trials to drop before alignment.
+    sleap_file : str or path
+        Path to the SLEAP ``.analysis.h5`` file with the animal's tracked
+        body points.
+    behavioral_csv : str or path
+        Path to the trial file. See ``load_behavior_csv``.
+    frame0_time : float
+        Video time at the behavior time ``sync_time_s``, in seconds.
+        Required.
     config : RigConfig or None, optional
-        Rig and pose-model settings. If ``None``, ``DEFAULT_CONFIG`` is used.
+        Rig and pose-model settings. None requires ``posterior_nodes`` and
+        ``heading_node``, and uses the default for every other setting.
     pre_s : float, optional
-        Seconds included before center entry. The config value is used when this
-        argument is not supplied.
+        Time kept before center entry, in seconds. Defaults to the
+        ``config`` value.
     post_s : float, optional
-        Seconds included after choice entry. The config value is used when this
-        argument is not supplied.
+        Time kept after choice entry, in seconds. Defaults to the ``config``
+        value.
     posterior_nodes : sequence of str, optional
-        Node names used to compute the posterior centroid. The config value is used
-        when this argument is not supplied.
+        Names of the posterior body points. Defaults to the ``config`` value.
     heading_node : str or None, optional
-        Node name used as the head of the heading vector. Pass ``None`` for ear-only
-        data. The config value is used when this argument is not supplied.
+        Name of the point at the front of the head, or None for ear-only
+        data. Defaults to the ``config`` value.
     centroid_nodes : sequence of str or None, optional
-        Node names averaged to compute the centroid. The config value is used when
-        this argument is not supplied.
+        Body points averaged to give the centroid. Defaults to the
+        ``config`` value.
+    sync_time_s : float
+        Behavior-clock time that ``frame0_time`` refers to, in seconds.
+        Usually the center entry of one trial checked against the video.
+    ports_record : dict or None, optional
+        Saved port positions for this session, from
+        ``read_saved_port_geometry``. Default is None.
+    port_reference_h5 : str or path or None, optional
+        Path to a SLEAP file that tracks the fixed port landmarks. It must
+        come from the same camera view as ``sleap_file``. Default is None.
+    port_nodes : dict or None, optional
+        Names of the landmarks for each port in ``port_reference_h5``. Keys
+        are ``"center"``, ``"choice_L"``, and ``"choice_R"``. Required with
+        ``port_reference_h5``.
+    drift_ppm : float, optional
+        Rate difference between the behavior and video clocks, in parts per
+        million. Estimate it with ``estimate_clock_drift`` and check it
+        against the video. Default is 0.0.
+    has_sampling : bool, optional
+        Set to False for a task with no sampling period. Default is True.
+    animal_id : str or None, optional
+        Expected animal. The trial file must match it. Default is None.
+    drop_bad_trials : bool, optional
+        If True, drop trials that fail behavioral checks instead of stopping.
+        Default is False.
+    renumber_trials : bool, optional
+        If True, renumber surviving trials consecutively starting at 1.
+        Default is False.
+    write_trial_log : bool, optional
+        If True, write ``<stem>_trial_log.csv`` whenever trials are dropped
+        or renumbered. Default is True.
+    log_csv : str or path or None, optional
+        Custom path for the trial log CSV. Default is None.
 
     Returns
     -------
     trials : list of dict
-        Trial dictionaries from ``build_trials``.
+        One window per trial. See ``build_trials``.
     df : pandas.DataFrame
-        Cleaned behavioral table from ``load_behavior_csv``.
+        The checked trial table.
     series : dict
-        Session-level pose and kinematic series from ``compute_session_series``.
+        Whole-session signals. See ``compute_session_series``. Also contains
+        the port measurements and the settings used.
     ports : dict of str to numpy.ndarray
-        Estimated port coordinates from ``locate_ports``.
+        Positions of ``"center"``, ``"choice_L"``, and ``"choice_R"``, in
+        pixels.
     frame0_time : float
-        Video time of the first behavioral trial, in seconds.
+        Video time at ``sync_time_s``, in seconds.
 
     Raises
     ------
     ValueError
-        If ``frame0_time`` is ``None``."""
-    cfg = config if config is not None else DEFAULT_CONFIG
+        If ``frame0_time`` or ``sync_time_s`` is missing or not finite, if
+        ``drift_ppm`` is not valid, or if the trial file fails its checks.
+
+    Examples
+    --------
+    Write a small synthetic session to a temporary folder. An ear-only pose
+    file is filmed at 25 Hz, and a second file tracks the three ports. Video
+    time 4 s matches behavior time 10 s.
+
+    >>> import pathlib, tempfile
+    >>> import h5py
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from erpa import RigConfig, load_session
+    >>> folder = pathlib.Path(tempfile.mkdtemp())
+    >>> behavior = pd.DataFrame({"animal_id": "R01", "trial": np.arange(1, 9),
+    ...     "time": 10.0 + 6.0 * np.arange(8), "sampling": 0.3, "rt": 0.5,
+    ...     "target": [0, 1] * 4, "choice": [0, 1, 0, 1, 1, 1, 0, 0]})
+    >>> behavior["error"] = (behavior.target != behavior.choice).astype(int)
+    >>> behavior.to_csv(folder / "R01_trials.csv", index=False)
+    >>> ports = {"center": (900, 350), "choice_L": (900, 180), "choice_R": (900, 520)}
+    >>> keys, path = [0.0], [(800, 350)]
+    >>> for row in behavior.itertuples():
+    ...     exit_s = row.time - 6.0 + row.sampling          # video seconds
+    ...     side = ports["choice_R" if row.choice else "choice_L"]
+    ...     for t, p in ((exit_s - row.sampling, ports["center"]), (exit_s, ports["center"]),
+    ...                  (exit_s + row.rt, side), (exit_s + 2.0, (800, 350))):
+    ...         keys.append(t * 25.0)
+    ...         path.append(p)
+    >>> frame = np.arange(60 * 25)
+    >>> x = np.interp(frame, keys, [p[0] for p in path]) - 40.0   # pixels
+    >>> y = np.interp(frame, keys, [p[1] for p in path])
+    >>> ears = np.stack([np.c_[x, y - 8], np.c_[x, y + 8]])       # (point, frame, xy)
+    >>> with h5py.File(folder / "R01.analysis.h5", "w") as h5:
+    ...     h5["tracks"] = ears.transpose(2, 0, 1)[None]
+    ...     h5["node_names"] = [b"leftear", b"rightear"]
+    >>> marks = np.array(list(ports.values()), dtype=float)
+    >>> with h5py.File(folder / "ports.analysis.h5", "w") as h5:
+    ...     h5["tracks"] = np.repeat(marks.T[None, :, :, None], 10, axis=-1)
+    ...     h5["node_names"] = [b"center_port", b"left_port", b"right_port"]
+
+    Load the session with the measured ports.
+
+    >>> rig = RigConfig(posterior_nodes=("leftear", "rightear"), heading_node=None)
+    >>> trials, df, series, ports_px, f0 = load_session(
+    ...     folder / "R01.analysis.h5", folder / "R01_trials.csv",
+    ...     frame0_time=4.0, sync_time_s=10.0, config=rig,
+    ...     port_reference_h5=folder / "ports.analysis.h5",
+    ...     port_nodes={"center": "center_port", "choice_L": "left_port",
+    ...                 "choice_R": "right_port"})
+    >>> len(trials)
+    8
+    >>> round(series["pixel_to_cm"], 4)          # 4 cm port spacing over 170 pixels
+    0.0235
+    >>> ports_px["choice_R"]
+    array([900., 520.])
+    """
+    if config is None:
+        if posterior_nodes is _UNSET or heading_node is _UNSET:
+            raise ValueError(
+                "Set the pose keypoints for this model: pass config=RigConfig(posterior_nodes=..., "
+                "heading_node=...), or pass posterior_nodes and heading_node."
+            )
+        cfg = RigConfig(posterior_nodes=posterior_nodes, heading_node=heading_node)
+    else:
+        cfg = config
     pre_s = cfg.pre_s if pre_s is _UNSET else pre_s
     post_s = cfg.post_s if post_s is _UNSET else post_s
-    posterior_nodes = cfg.posterior_nodes if posterior_nodes is _UNSET else posterior_nodes
+    posterior_nodes = (
+        cfg.posterior_nodes if posterior_nodes is _UNSET else posterior_nodes
+    )
     heading_node = cfg.heading_node if heading_node is _UNSET else heading_node
     centroid_nodes = cfg.centroid_nodes if centroid_nodes is _UNSET else centroid_nodes
 
@@ -1395,65 +1852,208 @@ def load_session(
             "before loading the session. estimate_frame0_time is available as an "
             "experimental helper, but it is not used automatically."
         )
-    frame0_time = float(frame0_time)
+    try:
+        frame0_time = float(frame0_time)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("frame0_time must be finite.") from exc
+    if not np.isfinite(frame0_time):
+        raise ValueError("frame0_time must be finite.")
+    sync_time_s = _finite_time(sync_time_s, "sync_time_s")
+    try:
+        drift_ppm = float(drift_ppm)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            "drift_ppm must be finite and greater than -1,000,000."
+        ) from exc
+    if not np.isfinite(drift_ppm) or drift_ppm <= -1e6:
+        raise ValueError("drift_ppm must be finite and greater than -1,000,000.")
 
-    node_data = load_sleap_data(
-        sleap_file, outlier_threshold=cfg.pose_outlier_threshold)
-    df = load_behavior_csv(behavioral_csv, trial_offset=trial_offset,
-                           valid_pct=cfg.valid_pct)
-
-    series_kw = dict(framerate=cfg.framerate,
-                     smoothing_window=cfg.smoothing_window,
-                     poly_order=cfg.poly_order,
-                     posterior_nodes=posterior_nodes,
-                     heading_node=heading_node,
-                     centroid_nodes=centroid_nodes)
-
-    # Build a provisional series to estimate port locations. Centroid positions
-    # are in pixels, so the provisional velocity scale does not affect alignment.
-    series = compute_session_series(node_data, **series_kw)
-    trials = build_trials(df, series, frame0_time, pre_s=pre_s, post_s=post_s)
-    ports = locate_ports(trials)
-
-    # When both choice ports are available, derive a session-specific spatial
-    # scale and rebuild the velocity-dependent trial fields.
+    from erpa import __version__
     from erpa.spatiotemporal.spatial import cm_per_pixel
-    if {"choice_L", "choice_R"} <= set(ports):
-        pix_cm = cm_per_pixel(ports, port_spacing_cm=cfg.port_spacing_cm)
-        series = compute_session_series(node_data, pixel_to_cm=pix_cm, **series_kw)
-        trials = build_trials(df, series, frame0_time, pre_s=pre_s, post_s=post_s)
-    else:
-        warnings.warn("Both choice ports were not located, so velocity stays on "
-                      "the PIXEL_TO_CM_CONVERSION scale.")
 
+    spacing = float(cfg.port_spacing_cm)
+    measured_ports = ports_record is not None or port_reference_h5 is not None
+    port_geometry: Dict[str, Any] = {}
+    if measured_ports or port_nodes is not None:
+        from erpa.core.ports import resolve_port_geometry
+
+        ports, port_geometry = resolve_port_geometry(
+            ports_record=ports_record,
+            port_reference_h5=port_reference_h5,
+            port_nodes=port_nodes,
+        )
+        if not np.isfinite(spacing) or spacing <= 0:
+            raise ValueError("port_spacing_cm must be finite and positive.")
+        # Port calibration is shared with trajectory-based port estimation.
+        pixel_to_cm = cm_per_pixel(ports, port_spacing_cm=spacing)
+
+    df = load_behavior_csv(
+        behavioral_csv,
+        has_sampling=has_sampling,
+        animal_id=animal_id,
+        drop_bad_trials=drop_bad_trials,
+        renumber_trials=renumber_trials,
+        write_trial_log=write_trial_log,
+        log_csv=log_csv,
+    )
+    node_data = load_sleap_data(
+        sleap_file, outlier_threshold=cfg.pose_outlier_threshold
+    )
+
+    series_kw = dict(
+        framerate=cfg.framerate,
+        smoothing_window=cfg.smoothing_window,
+        poly_order=cfg.poly_order,
+        posterior_nodes=posterior_nodes,
+        heading_node=heading_node,
+        heading_sign=cfg.heading_sign,
+        centroid_nodes=centroid_nodes,
+    )
+
+    if measured_ports:
+        series = compute_session_series(node_data, pixel_to_cm=pixel_to_cm, **series_kw)
+        trials = build_trials(
+            df,
+            series,
+            frame0_time,
+            pre_s=pre_s,
+            post_s=post_s,
+            sync_time_s=sync_time_s,
+            drift_ppm=drift_ppm,
+        )
+        series["port_geometry"] = {
+            **port_geometry,
+            "loaded_h5_path": os.path.abspath(sleap_file),
+            "port_spacing_cm": spacing,
+            "pixel_to_cm": float(pixel_to_cm),
+        }
+    else:
+        # Build a provisional series to estimate port locations. Centroid positions
+        # are in pixels, so the provisional velocity scale does not affect alignment.
+        series = compute_session_series(node_data, **series_kw)
+        trials = build_trials(
+            df,
+            series,
+            frame0_time,
+            pre_s=pre_s,
+            post_s=post_s,
+            sync_time_s=sync_time_s,
+            drift_ppm=drift_ppm,
+        )
+        ports = locate_ports(trials)
+
+        # When both choice ports are available, derive a session-specific spatial
+        # scale and rebuild the velocity-dependent trial fields.
+        if {"choice_L", "choice_R"} <= set(ports):
+            pixel_to_cm = cm_per_pixel(ports, port_spacing_cm=spacing)
+            series = compute_session_series(
+                node_data, pixel_to_cm=pixel_to_cm, **series_kw
+            )
+            trials = build_trials(
+                df,
+                series,
+                frame0_time,
+                pre_s=pre_s,
+                post_s=post_s,
+                sync_time_s=sync_time_s,
+                drift_ppm=drift_ppm,
+            )
+        else:
+            pixel_to_cm = series["pixel_to_cm"]
+            warnings.warn(
+                "Both choice ports were not located, so velocity stays on "
+                "the PIXEL_TO_CM_CONVERSION scale."
+            )
+
+    # Provenance is recorded for both port paths. pose_qc reads loaded_h5_path
+    # to confirm it is screening the file the trials actually came from.
+    series["extraction_config"] = {
+        "erpa_version": __version__,
+        "loader": "load_session",
+        "frame_alignment": "linear_drift" if drift_ppm != 0.0 else "constant_rate",
+        "drift_ppm": float(drift_ppm),
+        "framerate": float(cfg.framerate),
+        "effective_framerate": float(cfg.framerate) * (1.0 + drift_ppm * 1e-6),
+        "timebase": "nominal_video_seconds",
+        "timebase_description": (
+            "Frame axes, padding, and derivatives use the nominal video framerate; "
+            "effective_framerate is frames per behavior-clock second for event mapping."
+        ),
+        "loaded_h5_path": os.path.abspath(sleap_file),
+        "port_source": "measured" if measured_ports else "locate_ports",
+        "pixel_to_cm": float(pixel_to_cm),
+        "posterior_nodes": list(posterior_nodes),
+        "heading_node": heading_node,
+        "heading_sign": cfg.heading_sign,
+        "centroid_nodes": list(centroid_nodes) if centroid_nodes is not None else None,
+        "animal_nodes": list(node_data),
+        "pre_s": float(pre_s),
+        "post_s": float(post_s),
+        "smoothing_window": int(cfg.smoothing_window),
+        "poly_order": int(cfg.poly_order),
+        "pose_outlier_threshold": float(cfg.pose_outlier_threshold),
+        "port_spacing_cm": spacing,
+        "behavior": df.attrs["behavior_config"],
+        "sync_time_s": sync_time_s,
+        "frame0_time": frame0_time,
+        "behavioral_csv": os.path.abspath(behavioral_csv),
+    }
     return trials, df, series, ports, frame0_time
+
 
 def load_sleap_data(
     sleap_file: str,
     outlier_threshold: float = POSE_OUTLIER_THRESHOLD,
 ) -> NodeData:
-    """Load pose data from a SLEAP analysis HDF5 file.
+    """Read tracked body points from a SLEAP analysis file.
 
-    Reads tracked node locations, fills missing values, and replaces large
-    frame-to-frame jumps with interpolated values.
+    Missing positions are filled by straight-line interpolation. Missing
+    values at the start or end take the nearest tracked value. Single-frame
+    jumps larger than ``outlier_threshold`` are treated as tracking errors
+    and replaced.
 
     Parameters
     ----------
-    sleap_file : str
-        Path to a SLEAP ``.analysis.h5`` file.
+    sleap_file : str or path
+        Path to a SLEAP ``.analysis.h5`` file with one tracked animal.
     outlier_threshold : float, optional
-        Pixel displacement threshold used to flag a frame as a tracking outlier.
+        Jump size, in pixels, above which a frame that jumps away and back
+        is replaced. Default is 90.0.
 
     Returns
     -------
     dict of str to numpy.ndarray
-        Mapping from node name to position array. Each array has shape
-        ``(n_frames, 2, 1)`` and stores x and y coordinates.
+        One entry per body point. Each array has shape (n_frames, 2, 1) and
+        contains x and y in pixels.
 
     Notes
     -----
-    Missing values are filled by linear interpolation. Leading and trailing missing
-    values are filled with the nearest valid value."""
+    After this step, filled frames look like real data. Use
+    ``flag_pose_gaps`` on the original file to count frames that were
+    missing.
+
+    Examples
+    --------
+    A file with two ear points over 10 frames. One frame of the left ear
+    is missing.
+
+    >>> import pathlib, tempfile
+    >>> import h5py
+    >>> import numpy as np
+    >>> from erpa.core.session import load_sleap_data
+    >>> path = pathlib.Path(tempfile.mkdtemp()) / "R01.analysis.h5"
+    >>> x = 800.0 + 5.0 * np.arange(10)                       # pixels
+    >>> ears = np.stack([np.c_[x, np.full(10, 342.0)], np.c_[x, np.full(10, 358.0)]])
+    >>> ears[0, 4] = np.nan                                   # left ear lost in frame 4
+    >>> with h5py.File(path, "w") as h5:
+    ...     h5["tracks"] = ears.transpose(2, 0, 1)[None]      # (track, xy, point, frame)
+    ...     h5["node_names"] = [b"leftear", b"rightear"]
+    >>> pose = load_sleap_data(path)
+    >>> sorted(pose), pose["leftear"].shape
+    (['leftear', 'rightear'], (10, 2, 1))
+    >>> pose["leftear"][3:6, 0, 0]
+    array([815., 820., 825.])
+    """
     with h5py.File(sleap_file, "r") as f:
         locations = f["tracks"][:].T  # Transpose to (frames, nodes, xy, tracks)
         node_names = [n.decode() for n in f["node_names"][:]]
@@ -1469,29 +2069,47 @@ def load_sleap_data(
     # Clean outliers from each node's trajectory
     for node in node_data:
         node_data[node] = _clean_pose_outliers(
-            node_data[node],
-            threshold=outlier_threshold
+            node_data[node], threshold=outlier_threshold
         )
 
     return node_data
 
-def locate_ports(trials: Sequence[Trial]) -> Ports:
-    """Estimate port locations from trial event positions.
 
-    The center port is estimated from centroid positions at center entry. The left
-    and right choice ports are estimated from centroid positions at choice entry,
-    split by target side.
+def locate_ports(trials: Sequence[Trial]) -> Ports:
+    """Estimate port positions from where the animal was at port entries.
+
+    Use this only for sessions with no port measurement. Measured ports from
+    ``resolve_port_geometry`` are preferred, because estimated ports move
+    with any error in the event timing. The center port is the median
+    centroid position at center entry. Each choice port is the median
+    centroid position at choice entry, split by the chosen side.
 
     Parameters
     ----------
     trials : list of dict
-        Trial dictionaries from ``build_trials``.
+        Trials from ``build_trials`` or ``load_session``.
 
     Returns
     -------
     dict of str to numpy.ndarray
-        Mapping from port label to x-y coordinates. Possible keys are ``center``,
-        ``choice_L``, and ``choice_R``. Missing ports are omitted."""
+        Positions of ``"center"``, ``"choice_L"``, and ``"choice_R"``, in
+        pixels. A port with no trials is left out.
+
+    Examples
+    --------
+    Three trials with hand-set centroid positions at each event.
+
+    >>> import numpy as np
+    >>> from erpa import locate_ports
+    >>> def trial(choice, choice_xy):
+    ...     centroid = np.array([[860.0, 350.0], [860.0, 352.0], choice_xy])
+    ...     return {"centroid": centroid, "choice": choice,
+    ...             "events": {"center_entry": 0, "choice_entry": 2}}
+    >>> ports = locate_ports([trial(0, [860.0, 182.0]), trial(1, [860.0, 518.0]),
+    ...                       trial(1, [860.0, 522.0])])
+    >>> {name: xy.tolist() for name, xy in ports.items()}
+    {'center': [860.0, 350.0], 'choice_L': [860.0, 182.0], 'choice_R': [860.0, 520.0]}
+    """
     bins = {"center": [], "choice_L": [], "choice_R": []}
     for t in trials:
         cen = t["centroid"]
@@ -1508,50 +2126,78 @@ def locate_ports(trials: Sequence[Trial]) -> Ports:
             out[k] = np.nanmedian(np.array(vals), axis=0)
     return out
 
+
 def ports_array(ports: Mapping[str, np.ndarray]) -> np.ndarray:
-    """Stack port coordinates into a fixed-order array.
+    """Stack port positions into one array in a fixed order.
 
     Parameters
     ----------
-    ports : dict of str to numpy.ndarray
-        Mapping from port label to x-y coordinates.
+    ports : dict of str to array_like
+        Port positions in pixels, keyed by ``"center"``, ``"choice_L"``, and
+        ``"choice_R"``.
 
     Returns
     -------
-    numpy.ndarray
-        Port coordinates with shape ``(n_ports, 2)`` ordered as ``center``,
-        ``choice_L``, and ``choice_R`` when present."""
+    numpy.ndarray, shape (n_ports, 2)
+        Port positions in pixels, ordered center, left, right. Ports not in
+        ``ports`` are skipped.
+
+    Examples
+    --------
+    >>> from erpa import ports_array
+    >>> ports_array({"choice_R": (900, 520), "center": (900, 350),
+    ...              "choice_L": (900, 180)})
+    array([[900, 350],
+           [900, 180],
+           [900, 520]])
+    """
     order = [k for k in ("center", "choice_L", "choice_R") if k in ports]
     return np.array([ports[k] for k in order])
+
 
 def prepare_figure_trials(
     trials: Sequence[Trial],
     velocity_key: str = "lin_vel",
 ) -> List[Trial]:
-    """Add fields used by trajectory and velocity plotting functions.
+    """Add the fields that trajectory and speed plots use.
 
-    Returns shallow copies of trial dictionaries with plotting fields for the
-    trajectory, velocity, outcome, and velocity extrema.
+    For each trial, the speed peak after center exit and the rest minimum
+    before it are found with ``find_peak_velocity`` and
+    ``find_velocity_minimum``. The input trials are not changed.
 
     Parameters
     ----------
     trials : list of dict
-        Trial dictionaries from ``build_trials`` or ``load_session``.
+        Trials from ``build_trials`` or ``load_session``.
     velocity_key : str, optional
-        Trial key copied into the ``velocity`` field. Default is ``"lin_vel"``.
+        Name of the speed signal to use. Default is ``"lin_vel"``, the
+        centroid speed in cm/s.
 
     Returns
     -------
     list of dict
-        Shallow-copied trial dictionaries with ``trajectory``, ``velocity``,
-        ``error``, ``localmax``, ``lmax_idx``, and ``localmin`` fields added."""
+        Copies of the trials with these fields added. ``trajectory`` is the
+        centroid path in pixels. ``velocity`` is the chosen speed signal.
+        ``localmax`` is the peak speed, and ``lmax_idx`` its frame.
+        ``localmin`` is the frame of the rest minimum. ``error`` is 0 or 1.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from erpa import prepare_figure_trials
+    >>> speed = np.array([4, 2, 5, 3, 1, 5, 14, 30, 22, 8, 3], dtype=float)  # cm/s
+    >>> trial = {"centroid": np.zeros((11, 2)), "lin_vel": speed, "error": 0,
+    ...          "events": {"center_entry": 2, "center_exit": 4, "choice_entry": 9}}
+    >>> ready = prepare_figure_trials([trial])[0]
+    >>> ready["localmax"], ready["lmax_idx"], ready["localmin"]
+    (30.0, 7, 4)
+    """
     out = []
     for t in trials:
         vel = np.asarray(t[velocity_key], float)
         center_exit = t["events"].get("center_exit", 0)
         peak_vel, peak_idx = find_peak_velocity(vel, search_start=center_exit)
-        min_idx = (find_velocity_minimum(vel, peak_idx)
-                   if peak_idx is not None else 0)
+        min_idx = find_velocity_minimum(vel, peak_idx) if peak_idx is not None else 0
         d = dict(t)
         d["trajectory"] = t["centroid"]
         d["velocity"] = vel
@@ -1561,153 +2207,3 @@ def prepare_figure_trials(
         d["localmin"] = min_idx
         out.append(d)
     return out
-
-def resample_trajectory(
-    trajectory: np.ndarray,
-    original_length: int,
-    target_length: int = 100
-) -> np.ndarray:
-    """Resample a trajectory to a fixed number of samples.
-
-    Parameters
-    ----------
-    trajectory : np.ndarray
-        Position array with shape ``(n_frames, 2)``.
-    original_length : int
-        Number of valid samples from ``trajectory`` to use.
-    target_length : int, optional
-        Number of samples in the output trajectory.
-
-    Returns
-    -------
-    numpy.ndarray
-        Resampled trajectory with shape ``(target_length, 2)``."""
-    x = np.linspace(0, 1, original_length)
-    x_new = np.linspace(0, 1, target_length)
-
-    interp_func = interp1d(x, trajectory[:original_length], axis=0)
-    return interp_func(x_new)
-
-def resample_velocity(
-    velocity: np.ndarray,
-    original_length: int,
-    target_length: int = 100
-) -> np.ndarray:
-    """Resample a velocity profile to a fixed number of samples.
-
-    Parameters
-    ----------
-    velocity : np.ndarray
-        Velocity array.
-    original_length : int
-        Number of valid samples from ``velocity`` to use.
-    target_length : int, optional
-        Number of samples in the output velocity profile.
-
-    Returns
-    -------
-    numpy.ndarray
-        Resampled velocity array with shape ``(target_length,)`` for one-dimensional
-        input."""
-    x = np.linspace(0, 1, original_length)
-    x_new = np.linspace(0, 1, target_length)
-
-    interp_func = interp1d(x, velocity[:original_length], axis=0)
-    return interp_func(x_new)
-
-def reshape_trajectories(
-    trials: Sequence[Trial],
-    output_path: Optional[str] = None
-) -> np.ndarray:
-    """Pad trial trajectories to a common length.
-
-    Converts variable-length trial trajectories to a three-dimensional array
-    with NaN padding.
-
-    Parameters
-    ----------
-    trials : list of dict
-        Trial dictionaries containing a ``trajectory`` array.
-    output_path : str or None, optional
-        Path for saving the output as a ``.npy`` file. If ``None``, no file is
-        written.
-
-    Returns
-    -------
-    numpy.ndarray
-        Array with shape ``(n_trials, max_length, 2)``."""
-    max_len = max(len(t['trajectory']) for t in trials)
-    n_trials = len(trials)
-
-    output = np.full((n_trials, max_len, 2), np.nan)
-
-    for i, trial in enumerate(trials):
-        traj = trial['trajectory']
-        if traj.ndim == 3:
-            traj = traj[:, :, 0]  # Remove track dimension
-        output[i, :len(traj), :] = traj
-
-    if output_path:
-        np.save(output_path, output)
-
-    return output
-
-def synchronize_timescales(
-    behavioral_times: np.ndarray,
-    frame0_time: float,
-    framerate: int = DEFAULT_FRAMERATE,
-    use_decay_model: bool = False,
-    decay_coefficient: float = 29.407498,
-    dropped_frames_start: float = 0,
-    dropped_frames_interval: int = 6
-) -> Tuple[np.ndarray, float]:
-    """Convert behavioral times to video frame indices.
-
-    Converts behavioral timestamps to video frames using either the nominal
-    frame rate or a linear drift coefficient.
-
-    Parameters
-    ----------
-    behavioral_times : np.ndarray
-        Behavioral event times in seconds.
-    frame0_time : float
-        Video time, in seconds, corresponding to the first behavioral timestamp.
-    framerate : int, optional
-        Nominal video frame rate in frames per second.
-    use_decay_model : bool, optional
-        If ``True``, use ``decay_coefficient`` instead of ``framerate`` for the time
-        conversion.
-    decay_coefficient : float, optional
-        Effective frame-rate coefficient used when ``use_decay_model`` is ``True``.
-    dropped_frames_start : float, optional
-        Fraction of the session after which dropped-frame compensation is applied.
-        A value of 0 disables this compensation.
-    dropped_frames_interval : int, optional
-        Interval used in the dropped-frame compensation term.
-
-    Returns
-    -------
-    frame_indices : numpy.ndarray
-        Video frame indices for ``behavioral_times``.
-    effective_framerate : float
-        Frame rate used for the time conversion."""
-    times = behavioral_times
-
-    # Calculate dropped frame compensation
-    if dropped_frames_start > 0:
-        drop_threshold = float(times[-1]) * dropped_frames_start
-        extra_drops = (np.fix(times / drop_threshold) *
-                      np.round((times - times[0]) / (dropped_frames_interval * 100)))
-    else:
-        extra_drops = 0
-
-    if use_decay_model:
-        # Linear model for videos with drift
-        trial_starts = np.fix(-frame0_time + times * decay_coefficient) - 1 + extra_drops
-        effective_framerate = np.round(decay_coefficient)
-    else:
-        # Standard alignment
-        trial_starts = np.floor((times - times[0] + frame0_time) * framerate) + extra_drops
-        effective_framerate = framerate
-
-    return trial_starts, effective_framerate

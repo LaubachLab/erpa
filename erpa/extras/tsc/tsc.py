@@ -1,22 +1,7 @@
-"""
-Time-series classification for ERPA trials.
+"""Multichannel time-series assembly and MultiRocket feature extraction.
 
-This module builds multichannel time-series arrays for aeon-compatible
-classifiers and provides two feature-extraction pipelines:
-
-MultiRocket transform
-    Convolves each channel with a large bank of random kernels and extracts
-    summary statistics. Produces a high-dimensional feature matrix that
-    feeds a downstream classifier. Fast and consistently accurate.
-
-RandomShapelet transform
-    Finds short subsequences (shapelets) that best discriminate classes.
-    Produces a low-dimensional feature matrix whose columns have direct
-    interpretability as pattern matches in named time-series channels.
-
-Both pipelines produce a flat feature matrix compatible with
-``erpa.extras.classification.classification.classifier_importance`` and
-``cross_val_score``, so SHAP and permutation analysis apply to either.
+The returned flat features can feed a downstream classifier. The fitted
+transformer is also returned so held-out trials use the training transform.
 """
 
 import numpy as np
@@ -78,44 +63,83 @@ def _channel(trials, ports, name, n_points, node, node_names):
     raise ValueError(f"unknown channel '{name}'")
 
 
-def assemble_channels(trials, ports, node_names=None, n_points=60,
+def assemble_channels(trials, ports, node_names=None, n_points=30,
                       channels=DEFAULT_CHANNELS, node="centroid"):
-    """
-    Assemble multiple channels into a classifier-ready array.
+    """Stack several per-trial curves into one array for time-series classification.
 
-    Each channel is built separately and indexed by trial ``idx``. The returned
-    array keeps only trials present in every requested channel.
+    Each channel is built on its own. ``"time:..."`` channels stretch the
+    movement from center exit to choice entry to a common time base.
+    ``"space:..."`` channels resample it at equal steps of distance
+    traveled. A trial is kept only if every channel could be built for it.
 
     Parameters
     ----------
     trials : list of dict
-        ERPA trial dictionaries.
+        Trials from ``build_trials`` or ``load_session``.
     ports : dict
-        Port locations used by spatial-frame channels.
+        Positions of ``"center"``, ``"choice_L"``, and ``"choice_R"``, in
+        pixels.
     node_names : sequence of str or None, optional
-        Pose-node names used when ``node`` selects a keypoint.
+        Names of the tracked points. Needed when ``node`` is not
+        ``"centroid"``.
     n_points : int, optional
-        Number of samples in each channel.
+        Samples per channel. Default is 30.
     channels : sequence of str, optional
-        Channel names to build and stack.
+        Channels to build. Default is ``("time:lin_vel", "time:ang_vel",
+        "space:deviation", "space:speed")``.
     node : str, optional
-        Position source used by spatial-frame channels.
+        Body point used for the space channels. Default is ``"centroid"``.
 
     Returns
     -------
-    X : numpy.ndarray
-        Multichannel array with shape ``(n_kept, n_channels, n_points)`` and
-        dtype ``float32``.
+    X : numpy.ndarray, shape (n_trials, n_channels, n_points)
+        The stacked curves, as 32-bit floats, each in its own units.
     channel_names : list of str
-        Channel names in the same order as the second axis of ``X``.
+        The channel names, in the order of the second axis.
     meta : pandas.DataFrame
-        Metadata for the kept trials, in the same row order as ``X``.
+        One row of trial information per kept trial, in the order of ``X``.
 
-    Notes
-    -----
-    Time-frame channels normalize the movement segment duration. Space-frame
-    channels normalize path length. Because each channel has its own trial
-    inclusion checks, the final array uses the intersection of trial indices.
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from erpa import build_trials, compute_session_series
+    >>> rng = np.random.default_rng(1)
+    >>> ports = {"center": np.array([900.0, 350.0]),                 # pixels
+    ...          "choice_L": np.array([900.0, 180.0]),
+    ...          "choice_R": np.array([900.0, 520.0])}
+    >>> behavior = pd.DataFrame({"trial": np.arange(1, 13),
+    ...     "time": 10.0 + 6.0 * np.arange(12), "sampling": 0.3,
+    ...     "rt": rng.uniform(0.4, 0.7, 12).round(3), "target": np.arange(12) % 2})
+    >>> behavior["choice"] = np.where(behavior.trial.isin([4, 9]),
+    ...                               1 - behavior.target, behavior.target)
+    >>> behavior["error"] = (behavior.choice != behavior.target).astype(int)
+    >>> keys, x, y, head = [0.0], [820.0], [350.0], [0.0]
+    >>> for row in behavior.itertuples():
+    ...     enter = (row.time - 6.0) * 25.0          # video frame of center entry
+    ...     leave = enter + row.sampling * 25.0
+    ...     arrive = leave + row.rt * 25.0
+    ...     s = 1 if row.choice else -1              # +1 for the right port
+    ...     dip, bow = rng.uniform(0.0, 30.0), rng.uniform(10.0, 40.0)   # pixels
+    ...     keys += [enter - 15, enter, leave, leave + 4, (leave + arrive) / 2, arrive, arrive + 40]
+    ...     x += [820.0, 860.0, 860.0, 855.0, 860.0 - bow, 860.0, 820.0]
+    ...     y += [350.0, 350.0, 350.0, 350.0 - s * dip, 350.0 + s * 85.0, 350.0 + s * 170.0, 350.0]
+    ...     head += [0.0, 0.0, 0.0, -s * 0.3, s * 0.8, s * 0.5, 0.0]       # radians
+    >>> frame = np.arange(int(keys[-1]) + 50)
+    >>> cx, cy, h = (np.interp(frame, keys, v) for v in (x, y, head))
+    >>> ear = 8.0 * np.c_[np.sin(h), -np.cos(h)]          # half the ear-to-ear line
+    >>> pose = {"leftear": (np.c_[cx, cy] + ear)[:, :, None],
+    ...         "rightear": (np.c_[cx, cy] - ear)[:, :, None]}
+    >>> series = compute_session_series(pose, framerate=25.0,
+    ...     posterior_nodes=("leftear", "rightear"), heading_node=None,
+    ...     pixel_to_cm=4.0 / 170.0)
+    >>> trials = build_trials(behavior, series, frame0_time=4.0, sync_time_s=10.0)
+    >>> from erpa.extras.tsc.tsc import assemble_channels
+    >>> X, names, meta = assemble_channels(trials, ports)
+    >>> X.shape, X.dtype
+    ((12, 4, 30), dtype('float32'))
+    >>> names
+    ['time:lin_vel', 'time:ang_vel', 'space:deviation', 'space:speed']
     """
     built, metas = {}, {}
     for name in channels:
@@ -137,114 +161,44 @@ def assemble_channels(trials, ports, node_names=None, n_points=60,
 
 
 def multirocket_transform(X, n_kernels=2000, random_state=0):
-    """
-    Apply the MultiRocket transform to a multichannel time-series array.
+    """Turn multichannel trial curves into many summary features with MultiRocket.
 
-    MultiRocket convolves each channel with a large bank of random kernels and
-    extracts two summary statistics per kernel (PPV and max), producing a
-    flat feature matrix suitable for a downstream linear or gradient-boosting
-    classifier.
+    MultiRocket filters each channel with a large set of random kernels and
+    pools the results, from the curves and from their differences. The flat
+    features can feed a linear or gradient-boosting classifier. Needs the
+    optional ``aeon`` package.
 
     Parameters
     ----------
-    X : numpy.ndarray
-        Multichannel array with shape ``(n_cases, n_channels, n_points)`` and
-        dtype ``float32``, as returned by ``assemble_channels``.
+    X : numpy.ndarray, shape (n_trials, n_channels, n_points)
+        Curves as 32-bit floats, as from ``assemble_channels``.
     n_kernels : int, optional
-        Number of random convolutional kernels per channel.
+        Number of random kernels. Default is 2000.
     random_state : int, optional
-        Random seed for kernel generation.
+        Seed for the kernels. Default is 0.
 
     Returns
     -------
-    X_features : numpy.ndarray
-        Feature matrix with shape ``(n_cases, n_features)`` and dtype
-        ``float32``.
+    X_features : numpy.ndarray, shape (n_trials, n_features)
+        The features.
+    transformer : MultiRocket
+        The fitted transform. Use its ``transform`` method on held-out
+        trials instead of fitting again.
 
-    Notes
-    -----
-    The feature count is approximately
-    ``n_kernels * n_channels * n_features_per_kernel``. MultiRocket is
-    imported from ``aeon`` inside this function.
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from erpa.extras.tsc.tsc import multirocket_transform
+    >>> rng = np.random.default_rng(0)
+    >>> curves = rng.normal(size=(10, 2, 30)).astype("float32")   # trials, channels, points
+    >>> features, transformer = multirocket_transform(curves, n_kernels=84)
+    >>> features.shape[0]
+    10
+    >>> transformer.transform(curves[:3]).shape[0]                # held-out trials
+    3
     """
     from aeon.transformations.collection.convolution_based import MultiRocket
 
     mr = MultiRocket(n_kernels=n_kernels, random_state=random_state)
     mr.fit(X)
     return mr.transform(X), mr
-
-
-def shapelet_transform(X, y, channel_names, n_shapelet_samples=500,
-                       max_shapelets=20, random_state=0, n_jobs=1):
-    """
-    Apply the RandomShapelet transform to a multichannel time-series array.
-
-    Shapelets are short subsequences that best discriminate classes by
-    information gain. The transform returns one feature per shapelet, equal to
-    the minimum z-normalised Euclidean distance from that shapelet to each
-    trial. The fitted shapelets are returned with their channel name, position,
-    length, and quality so the most discriminative patterns can be visualised.
-
-    Parameters
-    ----------
-    X : numpy.ndarray
-        Multichannel array with shape ``(n_cases, n_channels, n_points)`` and
-        dtype ``float32``, as returned by ``assemble_channels``. Cast to
-        ``float64`` internally before fitting to satisfy aeon's Numba backend.
-    y : array-like
-        Class labels aligned to rows of ``X``.
-    channel_names : list of str
-        Channel names aligned to the channel axis of ``X``, used to annotate
-        the returned shapelet summary.
-    n_shapelet_samples : int, optional
-        Number of candidate shapelets evaluated during fitting.
-    max_shapelets : int, optional
-        Maximum number of shapelets retained.
-    random_state : int, optional
-        Random seed for shapelet sampling.
-    n_jobs : int, optional
-        Number of parallel jobs for shapelet fitting.
-
-    Returns
-    -------
-    X_features : numpy.ndarray
-        Feature matrix with shape ``(n_cases, n_shapelets_found)``.
-    shapelet_summary : pandas.DataFrame
-        One row per fitted shapelet with columns ``quality``, ``length``,
-        ``position``, ``channel``, and ``series``, where ``series`` is the
-        raw shapelet array. Sorted by quality descending.
-    transformer : RandomShapeletTransform
-        The fitted transformer, for transforming new data.
-
-    Notes
-    -----
-    ``RandomShapeletTransform`` is imported from ``aeon`` inside this function.
-    """
-    from aeon.transformations.collection.shapelet_based import (
-        RandomShapeletTransform,
-    )
-
-    X64 = X.astype(np.float64)
-    rst = RandomShapeletTransform(
-        n_shapelet_samples=n_shapelet_samples,
-        max_shapelets=max_shapelets,
-        random_state=random_state,
-        n_jobs=n_jobs,
-    )
-    rst.fit(X64, y)
-    X_features = rst.transform(X64)
-
-    rows = []
-    for s in rst.shapelets:
-        quality, length, position, channel = s[0], s[1], s[2], s[3]
-        rows.append(dict(
-            quality=float(quality),
-            length=int(length),
-            position=int(position),
-            channel=channel_names[int(channel)],
-            series=s[6] if len(s) > 6 else np.array(s[-1]),
-        ))
-    summary = (pd.DataFrame(rows)
-               .sort_values("quality", ascending=False)
-               .reset_index(drop=True))
-    return X_features, summary, rst

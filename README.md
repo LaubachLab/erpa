@@ -1,222 +1,233 @@
-# ERPA
+# ERPA: Event-Related Pose Analysis
 
-[![License: BSD-3](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![tests](https://github.com/LaubachLab/erpa/actions/workflows/tests.yml/badge.svg)](https://github.com/LaubachLab/erpa/actions/workflows/tests.yml)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21109635.svg)](https://doi.org/10.5281/zenodo.21109635)
 
-How should we represent, quantify, and analyze behavior in an operant decision-making task? ERPA addresses this question with tools for pose-based kinematic analysis, functional data analysis, scalar feature extraction, and analysis pipelines for tabular and time-series classification, dimensionality reduction, and sequential sampling models (e.g., DDMs).
+How should we represent, quantify, and analyze physical movement during an operant decision-making task?
 
-ERPA aligns behavioral events with pose-tracking data and extracts movement measures from decision-making sessions. The package was developed for rodent decision-making tasks using SLEAP pose files and behavioral CSV files. The workflow is sufficiently general for other event-aligned pose analyses.
+Most behavioral neuroscience studies reduce every trial to the chosen option and the reaction time. These measures ignore the physical trajectory through which the decision unfolds. In freely moving animals, choices might reflect how the animal entered the response ports, where its head pointed as it sampled the stimuli, when and how it turned in choosing an option, and whether it reversed course while making a choice.
 
-ERPA handles the steps between raw tracking files and analysis-ready data: session loading, timestamp alignment, trial construction, port-location mapping, kinematic and spatial path measures, event-related trajectories, functional data analysis, and plotting. Additional modules provide complete analysis pipelines for PCA ordination, density clustering, tabular classification with SHAP-based feature importance, time-series classification with MultiRocket and shapelets, and permutation-based inference. Drift-diffusion modeling is supported through compatibility with HSSM.
+To address these issues, ERPA aligns overhead pose-tracking coordinates to trial events, much as event-related potential analysis aligns electrophysiology to task timestamps, and quantifies both per-trial movement summaries and frame-by-frame geometric and kinematic time series. We developed the package for our studies that use a two-alternative forced-choice task with collinear ports and pose estimation using SLEA. However, ERPA applies to any species, camera setup, or pose tracker (via SLEAP `.analysis.h5` exports) in a task with a center port and two choice ports.
 
-ERPA quantifies the decision trajectory from center exit to choice entry for collinear two-choice port layouts common in rodent studies. Scalar measures capture behavioral timing, spatial path geometry, and movement kinematics. Functional data analysis tools extract event-locked curves, perform elastic registration via the Fisher-Rao metric, and summarize amplitude and phase variation across trials using functional PCA.
+## Behavioral Task Geometry and Movement Signals
 
-The `extras` modules extend the core pipeline into complete analysis workflows. Scalar measures feed into pipelines for PCA ordination, density clustering, tabular classification with SHAP-based feature importance, and permutation-based inference. Movement trajectories feed into time-series classification using MultiRocket and shapelets, both of which provide channel-level interpretability alongside classifier performance.
+<img src="docs/Measures.png" alt="An animal moves from the center port to the right choice port. Keypoints are shown for its ears (green dots). Heading and movement direction are shown as arrows." width="640">
 
-Our release of the package on July 1, 2026 provides a fully function toolbox for pose analysis from operant decision-making tasks. Step-by-step tutorials covering each stage of the analysis pipeline will be posted shortly.
+How do head orientation and body movement separate a direct, committed choice from a mid-trial change of mind? ERPA models an arena with a center port flanked by two collinear choice ports. On each trial, the animal enters the center port, samples a stimulus, exits the center port, and travels to one of the two choice ports. On every video frame, ERPA separates **head direction** (where the tracked head points) from **path direction** (where the tracked centroid is traveling).
 
-**NOTE:** The package requires video recordings with **fixed frame rates**. USB cameras that record with variable frame rates are not currently supported.
+<img src="docs/Examples.png" alt="Two examples of movement in the task. Panel A shows a canonical trial, with a direct movement from the center port to the chosen port. Panel B shows an abnormal trial, with movement towards the unchosen port and a twisting path to the chosen port." width="1280">
 
-## Install
+The two example trials above come from the `MW02` recording in `data/` (rendered with the integrated ERPA Viewer). In **Panel A**, the animal enters the center port straight-on and moves directly to the chosen port. In **Panel B**, the animal enters at an offset angle, launches toward the unchosen port after center exit, and turns back along a curved route to the chosen port. The time-series panels beneath each path show two core continuous signals: choice-axis progress (position along the line connecting the two choice ports) and signed velocity toward the chosen port.
 
-Download or clone the ERPA repository from GitHub. Then open a terminal, move into the downloaded repository directory, and install the package.
+## Analysis Pipeline
 
-For example:
+<img src="docs/Pipeline.png" alt="The analysis pipeline used in the ERPA package." width="1280">
+
+ERPA turns raw pose coordinates and behavioral timestamps into event-related movement data in five steps:
+
+1. **Inputs:** Three files are used. They include the tracked body keypoints (`.analysis.h5`), measured port coordinates (`px`), and behavioral event timestamps (`.csv`). See `erpa/core/load_behavior_csv.md` for information about how to load the behavioral event timestamps.
+2. **Alignment:** Behavioral controller timestamps are mapped onto video frames using a verified synchronization event (`sync_time_s` and `frame0_time`) and an optional linear clock-drift correction (`drift_ppm`).
+3. **Quality control:** Audits the SLEAP file from center entry through choice entry, flagging missing frames or long dropouts so poorly tracked trials can be excluded or re-tracked before assembly and analysis.
+4. **Movement measures:** Computes frame-by-frame time series (calibrated speed in `cm/s`, choice-axis progress in `port spacings`, head and path angles in `rad`, and turning rates in `rad/s`) alongside `45` per-trial scalar summaries of movement timing, geometry, and kinematics.
+5. **Outputs:** Files are saved that contain per-trial scalars (`*_Scalars.csv`), frame-by-frame signals (`*_Continuous.parquet`), quality-control logs (`*_PoseQC.csv` and `*_TrajectoryQC.csv`), and a complete session record (`*_ERPA.joblib`) preserving each session's port coordinates and `cm/px` scale. Equal-distance resampled paths can then be extracted on demand for trajectory shape analysis.
+
+### Spatial and Temporal Terms
+
+| Term | Physical Definition in ERPA |
+|---|---|
+| **Center entry** | Timestamp when the animal enters the center port, initiating the trial. |
+| **Sampling (`sampling`)** | Hold duration from center entry to center exit, in `s` (`0` s in tasks without a sampling hold). |
+| **Center exit** | Timestamp when the animal leaves the center port. |
+| **Choice entry** | Timestamp when the animal enters the left (`0`) or right (`1`) choice port. |
+| **Reaction time (`rt`)** | Movement duration from center exit to choice entry, in `s`. |
+| **Decision window** | Full decision epoch from center entry through choice entry, inclusive. |
+| **Movement window** | Locomotor transit epoch from center exit through choice entry, inclusive. |
+| **Target and choice** | `target` is the rewarded side (`0` left, `1` right); `choice` is the port the animal entered. `"chosen"` and `"unchosen"` columns always reference `choice`. |
+| **Choice axis** | Straight line through the left and right choice ports (`0` at the center port, `+1` at the chosen port, and negative toward the unchosen port). |
+| **Cross-track offset** | Perpendicular distance from the choice axis. |
+| **Port spacing** | Center-to-chosen-port distance projected along the choice axis, normalizing trajectory lengths across different camera magnifications. |
+| **Head-path alignment** | Cosine of the angle between head direction and path direction (`+1` looking along travel, `0` perpendicular, and `-1` backing up). |
+
+## Behavioral Analyses and Interactive Tools
+
+What scientific questions can you ask once sessions are preprocessed and pooled?
+
+- **Path geometry and elastic shape analysis (`erpa.trajectory_analysis`):** Quantifies decision trajectories with geometric, choice-progress, and backtracking metrics, and compares whole 2D path shapes independently of travel speed using square-root velocity function (SRVF) alignment.
+- **Functional data analysis (`erpa.fda`):** Separates movement timing (`lin_vel_lag`) from amplitude via Fisher-Rao curve registration, extracts dominant waveform modes via functional principal component analysis (fPCA), and compares scores across experimental conditions.
+- **Multivariate movement motifs (`erpa_dynamics.analysis`):** Searches continuous decision-window signals for brief, repeating multi-channel micro-movements across trials using LAMA motif sets and STUMPY MASS distance profiles, calibrated against phase-randomized and PC-shuffled surrogate searches.
+
+### Interactive Viewers and Exploratory Workflows (`erpa.extras`)
+
+- **Single-trial Viewer (`erpa-viewer`):** Interactive desktop viewer displaying each trial's 2D trajectory, head-orientation vectors, and stacked continuous signals (static publication figures are also available headlessly via `plot_erpa_trial` and `erpa-plot-trial`).
+- **Trajectory extremes browser (`erpa-extremes-viewer`):** Interactive browser comparing trajectories at the upper and lower tails or tertiles of any scalar measure, or across custom trial labels.
+- **Angle explorer (`erpa-angle-explorer`):** Draggable posture widget demonstrating how head and path directions map onto cosine, sine, and head-path alignment traces.
+- **Within-animal outlier screen (`erpa.extras.outlier_screen`):** Ranks unusual trials using Isolation Forest and Local Outlier Factor consensus scores for visual inspection in the Viewer, without deleting data automatically.
+- **Tabular and time-series workflows:** Reference implementations for gradient-boosting trial classification with SHAP explanations, PaCMAP + HDBSCAN clustering, varimax PCA ordination, and MultiRocket time-series classification.
+
+## Package Architecture
+
+Installing ERPA provides two coordinated Python namespaces, `erpa` and `erpa_dynamics`:
+
+| Module | Functionality |
+|---|---|
+| `erpa.core` | `RigConfig`, SLEAP and trial-CSV loading, port landmark geometry, frame alignment, clock-drift estimation, and raw pose quality control. |
+| `erpa.preprocessing` | Single-session pipeline (`process_session`), port batch extraction (`extract_port_geometry`), multi-session pooling (`merge_processed_sessions`), and task-frame paths (`trajectory_paths`). |
+| `erpa.spatiotemporal` | Per-trial kinematic summary tables (`build_measure_table`) and event-related speed or deviation curves. |
+| `erpa.trajectory_analysis` | Decision-path metrics and elastic 2D shape analysis. |
+| `erpa.fda` | Fisher-Rao curve registration, functional PCA (`fpca_summary`), and nonparametric group comparisons (`score_summary`). |
+| `erpa.plotting` | Static single-trial figures (`plot_erpa_trial`), trajectory grids, fPCA/shape mode plots, and Okabe-Ito palettes. |
+| `erpa.extras` | Interactive Qt/Matplotlib viewers, outlier screening, and machine-learning workflow templates. |
+| `erpa_dynamics.continuous` | Frame-by-frame orientation, propulsion, and trajectory signals, event sampling (`sample_continuous_at_events`), and reversal counts. |
+| `erpa_dynamics.analysis` | Eight-signal motif packing, LAMA and STUMPY discovery, surrogate-search hypothesis tests, motif generality metrics, and Viewer exports. |
+
+## Data Requirements: Will ERPA Work With Your Rig?
+
+Which experimental recordings and measurements are required to run the pipeline?
+
+- **Single-animal pose file:** One SLEAP analysis HDF5 file (`.analysis.h5`) containing `tracks` of shape `(1, 2, n_nodes, n_frames)` and `node_names`. Pose data from DeepLabCut or other methods can be converted to SLEAP HDF5 format via the [movement](https://github.com/neuroinformatics-unit/movement) package ([Sirmpilatze and colleagues](https://zenodo.org/doi/10.5281/zenodo.12755724)).
+- **Head keypoints:** Tracked points marking the back of the head (such as `leftear` and `rightear`), plus an optional anterior point (such as `nose` or `snout`).
+- **Three-port task geometry:** A center port and two choice ports measured in pixels within the same camera view as the animal, with center entry, center exit, and choice entry logged per trial (`has_sampling=False` supports tasks without a center hold; reward entry is optional).
+- **Validated trial CSV:** One CSV file per session matching [docs/input_formats.md](docs/input_formats.md).
+- **Constant-rate video and one verified sync event:** Fixed-frame-rate video (variable-frame-rate recordings without hardware frame timestamps are not supported) plus one trial event (`sync_time_s`) whose video timestamp (`frame0_time`) you have verified visually in the recording (`estimate_frame0_time` provides an exploratory check only).
+
+ERPA was developed on rats performing a visually guided two-alternative forced-choice task ([White et al., 2024](https://www.eneuro.org/content/11/5/ENEURO.0142-24.2024.abstract); [Palmer et al., 2024](https://www.jneurosci.org/content/44/46/e0550242024.abstract)). Adjust `framerate`, `port_spacing_cm`, and velocity thresholds in `RigConfig` when adapting the pipeline to another arena size or species.
+
+## Installation
+
+ERPA requires Python `3.10` or newer. Clone the repository and install with `mamba` (or `conda`) and `pip`:
 
 ```bash
 git clone https://github.com/LaubachLab/erpa.git
 cd erpa
-pip install -e .
+mamba create -n erpa -c conda-forge python=3.12 pip
+mamba activate erpa
+mamba install -c conda-forge jupyterlab ipywidgets
+pip install -e ".[test,viewer,motifs,trajectory,extras,notebooks]"
 ```
 
-If you downloaded the repository as a ZIP file instead, unzip it first, then move into the unzipped folder before running:
+The `-e` flag installs ERPA in editable mode from the local repository folder (omit `-e` for a standard copy install). Running `pip install -e .` installs the lightweight core (`numpy`, `pandas`, `scipy`, `h5py`, `joblib`, and `pyarrow`), while optional extras enable specialized modules:
 
-```bash
-pip install -e .
-```
+| Extra Group | Installed Packages | Capabilities |
+|---|---|---|
+| `plotting` | `matplotlib`, `seaborn` | Static trial, trajectory, and curve figures (`erpa-plot-trial`, `erpa-angle-explorer`) |
+| `viewer` | `PySide6`, `matplotlib`, `seaborn` | Interactive desktop Viewer (`erpa-viewer`) and extremes browser (`erpa-extremes-viewer`) |
+| `fda` | `fdasrsf` | Accelerated Fisher-Rao curve registration and elastic shape alignment |
+| `trajectory` | `fdasrsf`, `matplotlib`, `seaborn` | Elastic shape analysis and trajectory summary figures |
+| `motifs` | `numba`, `stumpy`, `threadpoolctl`, `tqdm`, `matplotlib`, `seaborn` | LAMA and STUMPY motif searches, surrogate tests, and motif figures |
+| `outliers` | `scikit-learn`, `matplotlib` | Within-animal outlier screening (`erpa.extras.outlier_screen`) |
+| `extras` | `scikit-learn`, `shap`, `pacmap`, `fast-hdbscan`, `aeon`, `matplotlib`, `seaborn` | Classification, clustering, ordination, and MultiRocket time-series workflows |
+| `notebooks` | `jupyterlab`, `ipykernel`, `matplotlib`, `seaborn`, `fdasrsf` | Preparation and tutorial Jupyter notebooks |
+| `test` | `pytest`, `matplotlib`, `seaborn` | Automated unit and doctest test suite |
 
-The `-e` option installs ERPA in editable mode. This means Python will use the files in this local folder when you import the package.
+## Quick Start
 
-Optional features can be installed as follows:
-
-```bash
-pip install -e ".[fda]"        # scikit-fda, fdasrsf: registration and FDA tools
-pip install -e ".[plot]"       # matplotlib, seaborn: plotting functions
-pip install -e ".[storage]"    # xarray, netcdf4: pooled registered datasets
-pip install -e ".[extras]"     # optional dependencies for example analyses
-```
-
-With mamba (or if you use conda, swap conda for mamba below):
-
-```bash
-mamba create -n ERPA -c conda-forge python=3.12 numpy pandas scipy h5py
-mamba activate ERPA
-pip install -e .
-```
-
-For notebook use without installing the package, add the repository path before importing ERPA.
+Run the snippet below from the repository root to process `data/MW02_2026-03-18_*` and write all five session outputs to a new `processed/` directory:
 
 ```python
-import sys
-sys.path.insert(0, PATH_TO_REPOSITORY)
-import erpa
-```
+from erpa.core.config import RigConfig
+from erpa.core.ports import read_saved_port_geometry
+from erpa.preprocessing import process_session
 
-## Getting started
-
-Start with `load_session` in `erpa.core.session`. It loads a SLEAP `.analysis.h5` file and a behavioral CSV, synchronizes the two time bases, and returns an analysis-ready dataset for the rest of the package.
-
-```python
-from erpa.core.session import load_session
-
-trials, df, series, ports, frame0 = load_session(
-    "session.analysis.h5",
-    "behavior.csv",
-    frame0_time=5.32,
-    trial_offset=0,
+# Tracked ear keypoints, effective video frame rate in Hz, and port spacing in cm:
+rig_config = RigConfig(
+    posterior_nodes=("leftear", "rightear"),
+    centroid_nodes=("leftear", "rightear"),
+    heading_node=None,
+    framerate=25.0022,
+    port_spacing_cm=4.0,
 )
-```
 
-ERPA ships with default settings matched to the Laubach Lab rig. Pass a `RigConfig` from `erpa.core.config` to adapt the framerate, arena dimensions, or pose-model node names to your own setup.
-
-```python
-from erpa.core.config import DEFAULT_CONFIG
-
-config = DEFAULT_CONFIG.with_overrides(framerate=30)
-trials, df, series, ports, frame0 = load_session(
-    "session.analysis.h5",
-    "behavior.csv",
-    frame0_time=5.32,
-    config=config,
+# Measured center, left, and right port coordinates in video pixels:
+saved_ports = read_saved_port_geometry(
+    "data/MW02_2026-03-18_Ports.json",
+    "data/MW02_2026-03-18_Port_Centers.csv",
 )
-```
 
-`frame0_time` is the video timestamp, in seconds, corresponding to the first behavioral trial. It must be measured from the video directly and passed to `load_session`. ERPA includes an experimental helper, `estimate_frame0_time`, but any value it produces should be verified against the video before use in final analyses.
-
-## Measure tables
-
-`build_measure_table` returns one row per trial as a pandas DataFrame. It includes animal and session identifiers along with behavioral, spatial, kinematic, and functional data measures. `measure_columns(table)` returns the numeric analysis columns and excludes identifiers and categorical labels, making it easier to pass the table to PCA, clustering, classification, or modeling code without accidentally using target labels as predictors.
-
-```python
-from erpa.spatiotemporal.measures import build_measure_table, measure_columns
-
-table = build_measure_table(trials, ports)
-table_fda = build_measure_table(trials, ports, add_fda=True)
-X = table[measure_columns(table)]
-```
-
-The base measure table uses NumPy, pandas, SciPy, and h5py. `add_fda=True` requires the FDA dependencies and raises an `ImportError` if they are not installed.
-
-## Plotting spatial trajectories
-
-Trajectory plots show the animal's 2D movements for each trial in your dataset.
-
-Note: The default `"paper"` orientation assumes the ports are located on the right side of the raw video recording, which matches the recording setup used in our lab. If your rig uses a different camera orientation, use `orientation="raw"` or adjust the plotting transform before using paper-style trajectory figures.
-
-```python
-from erpa.core.session import prepare_figure_trials
-from erpa.plotting.trajectories import plot_trajectories
-
-fig = plot_trajectories(
-    prepare_figure_trials(trials),
-    orientation="paper",
+processed = process_session(
+    "data/MW02_2026-03-18_Pose.h5",
+    "data/MW02_2026-03-18_Trials.csv",
+    animal_id="MW02",
+    session_id="2026-03-18",
+    frame0_time=4.0,      # video timestamp in s of the synchronizing center entry
+    sync_time_s=5.984,    # behavior-clock timestamp in s of that same event
+    config=rig_config,
+    ports_record=saved_ports[("MW02", "2026-03-18")],
 )
+processed.save("processed")
 ```
 
-## FDA workflow
+The overhead camera recorded nominally at `25.0` Hz; `25.0022` Hz is this recording's drift-calibrated effective rate matching the reference files in `data/`. For new datasets, we recommend keeping nominal `framerate=25.0` Hz in `RigConfig` and passing `drift_ppm` to `process_session` (see [Frame rate and alignment](docs/frame_rate_and_alignment.md)).
 
-FDA tools are useful for analyzing the shape and timing of movement curves. The fdasrsf package is used for these analyses: https://github.com/jdtuck/fdasrsf_python
+Walk through the `MW02` recording interactively via [tutorial/erpa_tutorial.ipynb](tutorial/erpa_tutorial.ipynb), or batch-process multi-animal cohorts using the four sequential notebooks in [notebooks/Preparation](notebooks/README.md).
 
-A typical FDA workflow is:
+## Summary of Inputs and Outputs
 
-1. extract event-locked movement curves;
-2. register curves with Fisher-Rao elastic registration;
-3. summarize amplitude and phase variation;
-4. add selected FDA summaries to the trial-level measure table;
-5. optionally pool registered sessions into an xarray Dataset.
+### Inputs
 
-The FDA outputs can be used directly for functional summaries or added to downstream models and classifiers.
+| Input | Specification |
+|---|---|
+| **Pose file** | Single-animal SLEAP `.analysis.h5` file containing `tracks` and `node_names`. |
+| **Trial file** | One CSV per session with `animal_id`, `trial`, `time`, `sampling`, `rt`, `target`, `choice`, and `error` (plus optional metadata columns), in behavior-clock seconds (`s`). Validated without modification; see [docs/input_formats.md](docs/input_formats.md). |
+| **Port geometry** | Pixel coordinates `(x_px, y_px)` of `"center"`, `"choice_L"`, and `"choice_R"`, either loaded from saved port files (`read_saved_port_geometry`) or measured from tracked landmarks (`port_reference_h5`). |
+| **Rig configuration** | `RigConfig` declaring tracked head/centroid node names, `framerate` (`Hz`), and `port_spacing_cm` (`cm`). |
+| **Clock synchronization** | `sync_time_s` (behavior clock, `s`), `frame0_time` (matching video time, `s`), and optional `drift_ppm` (`ppm`), mapping timestamps via `video_time_s = (T - sync_time_s) * (1 + drift_ppm * 1e-6) + frame0_time`. See [docs/frame_rate_and_alignment.md](docs/frame_rate_and_alignment.md). |
 
-ERPA uses Fisher-Rao/SRVF elastic registration to separate amplitude variation (curve shape after alignment) from phase variation (the warping needed to align curves). For background on elastic registration, see Srivastava et al. (2011) and Tucker et al. (2013). For background on functional data analysis, see Marron et al. (2015).
+### Outputs
 
-References:
+| Output File | Contents & Physical Units |
+|---|---|
+| `*_Scalars.csv` | One row per retained trial: identity keys (`animal_id`, `session_id`, `trial`, `trial_uid`, `idx`), task columns, and `44` per-trial kinematic, turning, reversal, and path measures (`45` with `lin_vel_lag`). |
+| `*_Continuous.parquet` | One row per video frame inside each retained trial's extraction window (`cm/s` speeds, `port spacings` progress, `rad` angles, and `rad/s` turning rates), with extraction metadata stored in Parquet attributes. |
+| `*_ERPA.joblib` | Complete session dictionary (retained trial records, port coordinates, `cm/px` scale, pose-QC tables, and `processing_config`) read by `erpa-viewer` and `merge_processed_sessions`. |
+| `*_PoseQC.csv` | Raw SLEAP tracking audit across every behavioral trial, logging dropout counts, gap lengths, and retention status. |
+| `*_TrajectoryQC.csv` | Per-trial calculation status (`ok` or `undefined`) and diagnostic reason for each of the decision-path measures. |
 
-Srivastava, A., Wu, W., Kurtek, S., Klassen, E., & Marron, J. S. (2011). Registration of functional data using Fisher-Rao metric. arXiv preprint arXiv:1103.3817.
+See the [Measurement dictionary](erpa/MEASUREMENTS.md) for every scalar definition and unit.
 
-Tucker, J. D., Wu, W., & Srivastava, A. (2013). Generative models for functional data using phase and amplitude separation. Computational Statistics & Data Analysis, 61, 50-66.
+## Validation and Experimental Caveats
 
-Marron, J. S., Ramsay, J. O., Sangalli, L. M., & Srivastava, A. (2015). Functional data analysis of amplitude and phase variation. Statistical Science, 468-484.
-
-## Modeling and classification workflows
-
-The `extras/` directory includes analyses built on top of the ERPA API:
-
-- tabular classification using geometric and kinematic features
-- time-series classification using continuous measures such as linear and angular velocity
-- PCA and varimax ordination of geometric and kinematic features
-- cluster analysis of geometric and kinematic features
-- cluster analysis of registered FDA curves
-- partial correlation analysis with permutation testing (e.g., to examine correlation between the properties of a stimulus and a geometric or kinematic measure with the effect of RT factored out)
-
-## Layout
-
-```text
-erpa/
-  core/
-    config.py            RigConfig and pose settings
-    session.py           session loading, synchronization, and trial construction
-
-  spatiotemporal/
-    spatial.py           geometric and kinematic trial measures
-    curves.py            event-locked movement curves and keypoint speed curves
-    measures.py          per-trial measure table assembly
-
-  fda/
-    registration.py      elastic registration and registration summaries
-    functional.py        event-locked FDA wrappers
-    variability.py       fPCA and elastic-shape variability summaries
-    dataset.py           registered-session pooling into xarray Datasets
-
-  plotting/
-    trajectories.py      trajectory, landmark, and velocity plots
-    curves.py            registered-curve and functional-data plots
-
-  extras/
-    classification/
-      classification.py   gradient boosting with SHAP-based feature importance
-
-    clustering/
-      clustering.py        PaCMAP and HDBSCAN clustering of measure tables
-      fda_clustering.py    K-medoids clustering of registered curves and FDA scores
-
-    dimensionality_reduction/
-      pca_ordination.py    PCA and varimax ordination of measure tables
-
-    stats/
-      permutation.py       rank effect sizes and condition-permutation tests
-
-    tsc/
-      tsc.py               time-series classification using MultiRocket and Shapelets
-
-tests/
-  ...
-```
-
-## Testing
-
-Run the test suite from the repository root.
+Run the automated test suite from the repository root:
 
 ```bash
-pytest
+pytest                  # full suite
+pytest -m "not slow"    # fast synthetic ground-truth and doctest checks only
 ```
 
-The tests are intended to check the main numerical and data-assembly routines. They are not a substitute for session-level quality control. For real datasets, always inspect synchronization, port detection, trajectory orientation, trial counts, and the relationship between behavioral and video-derived timing.
+Tested Python environments and numerical tolerances appear in [docs/validation.md](docs/validation.md). Keep three experimental boundaries in mind on your own data:
 
-## Authors
+- **Synchronization accuracy depends on visual verification:** Kinematic alignment is only as accurate as `frame0_time` and `sync_time_s`; verify both directly against video frames.
+- **Rig and frame-rate sensitivity:** Step-summed path metrics above `40` Hz accumulate pose jitter with frame rate; review [docs/trajectory_analysis.md](docs/trajectory_analysis.md) before comparing recordings across cameras.
+- **Software tests do not replace dataset QC:** Always inspect clock drift, port landmark stability, cross-track sign orientation, and pose-QC drop rates on every new cohort.
 
-ERPA began as a single Python module developed by Jason Blackmer for data structures, plotting routines, and velocity-curve analysis. Mark Laubach later expanded the module into a package for event-related pose analysis, geometric feature extraction, functional data analysis, and outputs suitable for tabular and time-series classifiers. Kevin Chavez Lopez and Sarah Katz provided feedback and tested early versions during package development. Video data used to develop the package was collected by Kevin Chavez Lopez. The research team is based in the Department of Neuroscience at American University.
+## Documentation Map
 
-## Development notes
+- **Start here:** [Angle guide](erpa/extras/angle_explorer/README.md) (illustrated head/path orientation primer) and [Measurement dictionary](erpa/MEASUREMENTS.md) (every trial measure's window, reference, and unit).
+- **In-depth technical guides:** [docs/README.md](docs/README.md) indexes all guides covering input formats, identities, preprocessing, clock alignment, angles, trajectory analysis, functional data analysis, movement motifs, trial plotting, and validation.
+- **Release history:** [CHANGELOG.md](CHANGELOG.md) details breaking changes from the July and August 2026 releases (files saved by those early versions are incompatible with `2026.12.21`; reprocess raw sessions directly).
 
-Claude (Anthropic), ChatGPT (OpenAI), and Gemini (Google) were used as coding and documentation assistants during development of this package. AI assistance included code refactoring, documentation revision, test-design suggestions, and algorithmic review. All code and documentation were reviewed, edited, and approved by the human authors, who take responsibility for the final package.
+## Citation, Upstream Methods, and License
+
+If you use ERPA in published work, please cite the software archive (see [CITATION.cff](CITATION.cff); a companion methods manuscript is in preparation):
+
+> Blackmer J, Chavez Lopez K, Katz S, Laubach M (2026). ERPA: Event-Related Pose Analysis, version 2026.12.21. Zenodo. https://doi.org/10.5281/zenodo.21109635
+
+### Methods and Libraries ERPA Builds Upon
+
+| Method | Role in ERPA | Upstream Source |
+|---|---|---|
+| Markerless pose estimation | Raw animal and port keypoint tracking (`.analysis.h5`) | SLEAP |
+| Fisher-Rao SRVF elastic registration | Speed-curve time alignment and 2D trajectory shape fPCA | `fdasrsf` (with built-in NumPy dynamic-programming fallback) |
+| LAMA multidimensional motif sets | Trial-constrained sub-trial motif discovery | Bundled from [leitmotifs](https://github.com/patrickzib/leitmotifs) (Schäfer & Leser, 2023) |
+| MASS distance profiles | Multi-family cross-trial motif discovery | [STUMPY](https://stumpy.readthedocs.io) (Law, 2019) |
+| Path straightness and sinuosity | Decision-trajectory tortuosity metrics | Batschelet (1981), Benhamou (2004), and `trajr` (McLean & Skowron Volponi, 2018) |
+| Isolation Forest & Local Outlier Factor | Within-animal consensus outlier ranking | `scikit-learn` |
+| MultiRocket | Multivariate time-series classification workflow | `aeon` |
+
+### Support, License, and Acknowledgments
+
+Report issues or ask questions on [GitHub Issues](https://github.com/LaubachLab/erpa/issues) or email `laubach.lab@gmail.com`.
+
+ERPA (`2026.12.21`) is distributed under the **GPL-3.0** license ([LICENSE](LICENSE)); the bundled LAMA implementation in `erpa_dynamics/analysis/` has a **GPL-3.0-only** notice documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (original July and August 2026 ERPA releases remain available under BSD 3-Clause).
+
+ERPA began as a single Python module by Jason Blackmer for data structures, plotting routines, and velocity-curve analysis, and was expanded by Mark Laubach to include event-related pose analysis, geometric trajectory metrics, functional data analysis, motif discovery, and classifier-ready outputs. Kevin Chavez Lopez collected the behavioral video datasets used during development, Sarah Katz processed the recordings in SLEAP, and both tested early releases in the Department of Neuroscience at American University. Claude (Anthropic), ChatGPT (OpenAI), and Gemini (Google) assisted with code drafting, package refactoring, documentation editing, test design, and algorithmic review; all final code and documentation were written, reviewed, and edited by the human authors.

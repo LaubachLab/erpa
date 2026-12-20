@@ -2,8 +2,9 @@ cff-version: "1.2.0"
 message: "If you use this software, please cite it as below."
 type: software
 title: "ERPA: Event-Related Pose Analysis"
-version: "2026.08.08"
-date-released: "2026-08-08"
+version: "2026.12.21"
+date-released: "2026-12-21"
+doi: "10.5281/zenodo.21109635"
 
 authors:
   - family-names: Blackmer
@@ -21,4 +22,10 @@ authors:
     affiliation: "American University, Department of Neuroscience"
 
 repository-code: "https://github.com/LaubachLab/erpa"
-license: "BSD-3-Clause"
+license: "GPL-3.0"
+keywords:
+  - neuroscience
+  - pose estimation
+  - kinematics
+  - SLEAP
+  - trajectory analysis

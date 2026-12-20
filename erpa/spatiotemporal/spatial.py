@@ -3,12 +3,12 @@
 This module computes scalar and curve-based measures from the decision movement,
 defined as the segment from center exit to choice entry. The functions use a
 one-dimensional decision axis for the collinear two-choice port layout.
-Distances are reported in centimeters when a pixel-to-centimeter scale is
-available.
+The scalar deviation and path-length outputs use projected center-to-chosen
+normalization. Stored velocities retain their saved units.
 """
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Dict, Literal, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -16,7 +16,10 @@ import pandas as pd
 from numpy.typing import ArrayLike
 from scipy.ndimage import gaussian_filter1d
 
-from erpa.util import as_meta_frame
+from erpa._identity import ANIMAL_COLUMNS, IDENTITY_COLUMNS, SESSION_COLUMNS
+from erpa.util import as_meta_frame, scalar_trial_metadata
+from erpa.spatiotemporal.entry import EntryMeasureConfig, entry_scalar_measures, _entry_index
+from erpa.core.angular_signals import ANGULAR_ALGORITHM
 
 
 Trial = Dict[str, Any]
@@ -26,36 +29,40 @@ DeviationDirection = Literal["chosen", "unchosen"]
 
 
 def decision_axis(ports: Ports) -> Tuple[np.ndarray, np.ndarray, float, float]:
-    """Compute the decision axis from port coordinates.
+    """Describe the line through the two choice ports.
 
-    The decision axis is the unit vector from the left choice port to the right
-    choice port. Choice ``1`` is on the positive side of this axis and choice
-    ``0`` is on the negative side.
+    The decision axis runs from the left choice port to the right choice
+    port. Positions are measured along it from the center port. A choice of
+    1, the right port, lies on the positive side. A choice of 0 lies on the
+    negative side.
 
     Parameters
     ----------
     ports : dict
-        Port locations. Required keys are ``"center"``, ``"choice_L"``, and
-        ``"choice_R"``. Each value must contain an ``(x, y)`` coordinate.
+        Positions of ``"center"``, ``"choice_L"``, and ``"choice_R"``, each an
+        ``(x, y)`` pair in pixels.
 
     Returns
     -------
-    center : np.ndarray
-        Center-port coordinate with shape ``(2,)``.
-    u : np.ndarray
-        Unit vector pointing from the left choice port to the right choice port,
-        with shape ``(2,)``.
+    center : numpy.ndarray, shape (2,)
+        Center-port position, in pixels.
+    u : numpy.ndarray, shape (2,)
+        Unit vector from the left port toward the right port.
     dR : float
-        Signed distance, in pixels, from the center port to the right choice
-        port along ``u``.
+        Distance from the center port to the right port along the axis, in
+        pixels. Positive when the center lies between the choice ports.
     dL : float
-        Signed distance, in pixels, from the center port to the left choice port
-        along ``u``.
+        Distance from the center port to the left port along the axis, in
+        pixels. Negative when the center lies between the choice ports.
 
-    Notes
-    -----
-    ``dR`` is expected to be positive and ``dL`` negative when the center port
-    lies between the two choice ports.
+    Examples
+    --------
+    >>> from erpa.spatiotemporal.spatial import decision_axis
+    >>> ports = {"center": (900.0, 350.0), "choice_L": (900.0, 180.0),
+    ...          "choice_R": (900.0, 520.0)}                     # pixels
+    >>> center, u, d_right, d_left = decision_axis(ports)
+    >>> u, d_right, d_left
+    (array([0., 1.]), 170.0, -170.0)
     """
     center = np.asarray(ports["center"], float)
     cL = np.asarray(ports["choice_L"], float)
@@ -68,31 +75,39 @@ def decision_axis(ports: Ports) -> Tuple[np.ndarray, np.ndarray, float, float]:
 
 
 def cm_per_pixel(ports: Ports, port_spacing_cm: float = 4.0) -> float:
-    """
-    Derive the centimeter-per-pixel scale from the choice-port spacing.
+    """Compute the image scale from the spacing of the choice ports.
 
-    The left and right choice ports are assumed to be separated by two equal
-    port gaps. The physical distance between adjacent ports is
-    ``port_spacing_cm``.
+    The left and right choice ports are taken to be two equal port gaps
+    apart, with the center port between them. Each gap is
+    ``port_spacing_cm`` long. The scale is that physical distance divided
+    by the measured distance in pixels.
 
     Parameters
     ----------
     ports : dict
-        Port locations. Required keys are ``"choice_L"`` and ``"choice_R"``.
-        Each value must contain an ``(x, y)`` coordinate.
+        Positions of ``"choice_L"`` and ``"choice_R"``, each an ``(x, y)``
+        pair in pixels.
     port_spacing_cm : float, optional
-        Physical distance between adjacent ports in centimeters.
+        Distance between adjacent ports, in cm. Default is 4.0.
 
     Returns
     -------
     float
-        Centimeters per pixel.
+        Scale, in cm per pixel.
 
     Raises
     ------
     ValueError
-        If the detected left and right choice ports have the same pixel
-        coordinate.
+        If the two choice ports have the same position.
+
+    Examples
+    --------
+    Choice ports 340 pixels apart, two 4-cm gaps.
+
+    >>> from erpa.spatiotemporal.spatial import cm_per_pixel
+    >>> ports = {"choice_L": (900.0, 180.0), "choice_R": (900.0, 520.0)}
+    >>> round(cm_per_pixel(ports, port_spacing_cm=4.0), 5)   # cm per pixel
+    0.02353
     """
     cL = np.asarray(ports["choice_L"], float)
     cR = np.asarray(ports["choice_R"], float)
@@ -180,24 +195,40 @@ def _arclen(xy: np.ndarray) -> np.ndarray:
     return np.concatenate([[0.0], np.cumsum(step)])
 
 
-def arclength_resample(xy: ArrayLike, n_points: int = 50) -> np.ndarray:
-    """Resample a two-dimensional trajectory at equal arc-length intervals.
+def arclength_resample(xy: ArrayLike, n_points: int = 30) -> np.ndarray:
+    """Resample a path at equal steps of distance traveled.
 
-    Arc-length resampling represents path shape as a function of distance
-    traveled rather than elapsed time.
+    Time-based samples bunch up where the animal is slow. Distance-based
+    samples spread evenly along the path, so the result describes the shape
+    of the path regardless of speed.
 
     Parameters
     ----------
-    xy : np.ndarray
-        Position array with shape ``(n_frames, 2)``.
+    xy : array_like, shape (n_frames, 2)
+        Positions along the path, in any unit, usually pixels.
     n_points : int, optional
-        Number of samples in the resampled trajectory.
+        Number of points in the result. Default is 30.
 
     Returns
     -------
-    np.ndarray
-        Resampled trajectory with shape ``(n_points, 2)``. If the original path
-        length is zero, the first point is repeated.
+    numpy.ndarray, shape (n_points, 2)
+        Positions at equal distances along the path, in the units of
+        ``xy``. A path that never moves returns its first point repeated.
+
+    Examples
+    --------
+    An L-shaped path. The animal moves 30 pixels in 3 frames, then 30 pixels
+    in 1 frame. Five equally spaced points fall 15 pixels apart.
+
+    >>> import numpy as np
+    >>> from erpa.spatiotemporal.spatial import arclength_resample
+    >>> xy = np.array([[0, 0], [10, 0], [20, 0], [30, 0], [30, 30]], dtype=float)
+    >>> arclength_resample(xy, n_points=5)
+    array([[ 0.,  0.],
+           [15.,  0.],
+           [30.,  0.],
+           [30., 15.],
+           [30., 30.]])
     """
     xy = np.asarray(xy, float)
     arc = _arclen(xy)
@@ -210,92 +241,133 @@ def arclength_resample(xy: ArrayLike, n_points: int = 50) -> np.ndarray:
 
 @dataclass
 class TrialGeometry:
-    """Geometry and kinematic landmarks for one trial.
+    """Landmarks and summary measures of one trial's movement to the chosen port.
+
+    ``compute_trial_geometry`` returns this record. Use it to plot or check
+    the landmarks behind each summary measure. The decision segment runs
+    from center exit to choice entry. All frame indices count from the
+    start of that segment unless stated.
 
     Attributes
     ----------
     idx : int
-        Trial index after filtering.
+        Position of the trial in the session's trial list.
     choice : int
-        Chosen side coded as ``0`` for left and ``1`` for right.
+        Chosen side, 0 for left or 1 for right.
     error : int
-        Trial outcome coded as ``1`` for error and ``0`` for correct.
+        1 for an error trial, 0 for a correct trial.
     s : float
-        Sign of the chosen direction along the decision axis.
+        +1 when the chosen port lies in the positive direction of the
+        decision axis, -1 otherwise.
     fps : float
-        Video frame rate in frames per second.
+        Video frame rate, in Hz.
     pix : float
-        Centimeters per pixel.
-    center : np.ndarray
-        Center-port coordinate.
-    u : np.ndarray
-        Unit decision-axis vector.
-    chosen_port : np.ndarray
-        Coordinate of the chosen port.
-    unchosen_port : np.ndarray
-        Coordinate of the unchosen port.
+        Image scale, in cm per pixel.
+    center : numpy.ndarray
+        Center-port position, in pixels.
+    u : numpy.ndarray
+        Unit vector of the decision axis, from left port to right port.
+    chosen_port, unchosen_port : numpy.ndarray
+        Positions of the chosen and unchosen ports, in pixels.
     d_chosen : float
-        Center-to-chosen-port distance in pixels.
-    ce : int
-        Center-exit frame index.
-    ch : int
-        Choice-entry frame index.
-    xy : np.ndarray
-        Raw decision-segment positions.
-    sm : np.ndarray
-        Smoothed decision-segment positions.
-    arc : np.ndarray
-        Cumulative arc length of the smoothed path.
+        Distance from the center port to the chosen port, in pixels.
+    ce, ch : int
+        Frames of center exit and choice entry within the trial window.
+    xy, sm : numpy.ndarray
+        Raw and smoothed positions over the segment, in pixels.
+    arc : numpy.ndarray
+        Distance traveled along the smoothed path, in pixels.
     total : float
-        Total smoothed path length in pixels.
+        Total length of the smoothed path, in pixels.
     disp : float
-        Straight-line displacement of the smoothed path in pixels.
-    p : np.ndarray
-        Signed projection of the path onto the decision axis.
+        Straight-line distance from start to end of the segment, in pixels.
+    p : numpy.ndarray
+        Position along the decision axis toward the chosen port, in pixels.
     i_dev : int
-        Index of maximum excursion toward the unchosen side.
+        Frame of the largest movement toward the unchosen port.
     dev_pix : float
-        Maximum excursion toward the unchosen side in pixels.
-    dev_point : np.ndarray
-        Position at ``i_dev``.
+        Size of that movement, in pixels.
+    dev_point : numpy.ndarray
+        Position at ``i_dev``, in pixels.
     idx_commit : int
-        First index where path progress reaches ``commit_frac`` of the
-        center-to-chosen-port distance.
+        First frame at which progress toward the chosen port reaches
+        ``commit_frac`` of the center-to-chosen-port distance.
     commit_thr : float
-        Commitment threshold in pixels.
+        That progress threshold, in pixels.
     commit_frac : float
-        Fraction of the center-to-chosen-port distance used for the commitment
-        threshold.
-    commit_point : np.ndarray
-        Position at ``idx_commit``.
+        Fraction of the center-to-chosen-port distance used for the
+        threshold, from 0 to 1.
+    commit_point : numpy.ndarray
+        Position at ``idx_commit``, in pixels.
     i_land : int
-        Index of the heading landmark.
-    head_point : np.ndarray
-        Position at ``i_land``.
-    head_vec : np.ndarray
-        Unit heading vector at ``i_land``.
+        Frame at which the early heading is read.
+    head_point : numpy.ndarray
+        Position at ``i_land``, in pixels.
+    head_vec : numpy.ndarray
+        Unit vector of the movement direction at ``i_land``.
     head_to_chosen : float
-        Projection of heading onto the chosen direction. Values near ``1`` point
-        toward the chosen port; values near ``-1`` point toward the unchosen
-        port.
+        How much that direction points toward the chosen port, from -1,
+        straight at the unchosen port, to 1, straight at the chosen port.
     landmark_frac : float
-        Fraction of path length used to select the heading landmark.
-    t : np.ndarray
-        Trial time axis.
-    lin_vel : np.ndarray
-        Linear velocity array.
-    ang_vel : np.ndarray
-        Angular velocity array.
+        Fraction of the path length at which the early heading is read.
+    t : numpy.ndarray
+        Trial time axis, in seconds.
+    lin_vel : numpy.ndarray
+        Centroid speed, in cm/s.
+    ang_vel : numpy.ndarray
+        Head turning rate, in radians per second.
     i_pkv : int
-        Index of peak linear velocity within the decision segment.
+        Frame of peak speed in the segment.
     i_pka : int
-        Index of peak absolute angular velocity near ``i_pkv``.
-    win : tuple
-        Start and stop indices of the angular-velocity search window.
+        Frame of peak head turning rate near ``i_pkv``.
+    win : tuple of int
+        First and last frame searched for the turning-rate peak.
     half : int
-        Half-width of the angular-velocity search window in frames.
+        Half-width of that search, in frames.
     scalars : dict
-        Scalar measures for the trial.
+        The trial's summary measures. See ``compute_trial_geometry``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from erpa import build_trials, compute_session_series
+    >>> rng = np.random.default_rng(1)
+    >>> ports = {"center": np.array([900.0, 350.0]),                 # pixels
+    ...          "choice_L": np.array([900.0, 180.0]),
+    ...          "choice_R": np.array([900.0, 520.0])}
+    >>> behavior = pd.DataFrame({"trial": np.arange(1, 13),
+    ...     "time": 10.0 + 6.0 * np.arange(12), "sampling": 0.3,
+    ...     "rt": rng.uniform(0.4, 0.7, 12).round(3), "target": np.arange(12) % 2})
+    >>> behavior["choice"] = np.where(behavior.trial.isin([4, 9]),
+    ...                               1 - behavior.target, behavior.target)
+    >>> behavior["error"] = (behavior.choice != behavior.target).astype(int)
+    >>> keys, x, y, head = [0.0], [820.0], [350.0], [0.0]
+    >>> for row in behavior.itertuples():
+    ...     enter = (row.time - 6.0) * 25.0          # video frame of center entry
+    ...     leave = enter + row.sampling * 25.0
+    ...     arrive = leave + row.rt * 25.0
+    ...     s = 1 if row.choice else -1              # +1 for the right port
+    ...     dip, bow = rng.uniform(0.0, 30.0), rng.uniform(10.0, 40.0)   # pixels
+    ...     keys += [enter - 15, enter, leave, leave + 4, (leave + arrive) / 2, arrive, arrive + 40]
+    ...     x += [820.0, 860.0, 860.0, 855.0, 860.0 - bow, 860.0, 820.0]
+    ...     y += [350.0, 350.0, 350.0, 350.0 - s * dip, 350.0 + s * 85.0, 350.0 + s * 170.0, 350.0]
+    ...     head += [0.0, 0.0, 0.0, -s * 0.3, s * 0.8, s * 0.5, 0.0]       # radians
+    >>> frame = np.arange(int(keys[-1]) + 50)
+    >>> cx, cy, h = (np.interp(frame, keys, v) for v in (x, y, head))
+    >>> ear = 8.0 * np.c_[np.sin(h), -np.cos(h)]          # half the ear-to-ear line
+    >>> pose = {"leftear": (np.c_[cx, cy] + ear)[:, :, None],
+    ...         "rightear": (np.c_[cx, cy] - ear)[:, :, None]}
+    >>> series = compute_session_series(pose, framerate=25.0,
+    ...     posterior_nodes=("leftear", "rightear"), heading_node=None,
+    ...     pixel_to_cm=4.0 / 170.0)
+    >>> trials = build_trials(behavior, series, frame0_time=4.0, sync_time_s=10.0)
+    >>> from erpa.spatiotemporal.spatial import compute_trial_geometry
+    >>> measures, geometry = compute_trial_geometry(trials[0], ports)
+    >>> type(geometry).__name__, geometry.choice
+    ('TrialGeometry', 0)
+    >>> round(geometry.d_chosen, 1), round(geometry.total, 1)      # pixels
+    (170.0, 168.8)
     """
     idx: int
     choice: int
@@ -348,53 +420,110 @@ def compute_trial_geometry(
     landmark_frac: float = 0.2,
     commit_frac: float = 0.5,
     smooth_sigma: float = 1.5,
+    *,
+    entry_config: Optional[EntryMeasureConfig] = None,
 ) -> Optional[Tuple[ScalarMeasures, TrialGeometry]]:
-    """Compute scalar measures and geometry landmarks for one trial.
+    """Measure one trial's movement from center exit to choice entry.
 
-    The decision segment runs from center exit through choice entry. Returns
-    ``None`` when the segment is clipped, contains fewer than four position
-    samples, includes non-finite values, or uses an unavailable node.
+    The decision segment runs from center exit through choice entry. The
+    function returns the trial's summary measures and the landmarks behind
+    them. It returns None when the segment is cut off by the trial window,
+    has fewer than four frames, contains missing positions, or names a body
+    point that was not tracked.
 
     Parameters
     ----------
     trial : dict
-        ERPA trial dictionary from ``build_trials`` or ``load_session``.
+        One trial from ``build_trials`` or ``load_session``.
     ports : dict
-        Port locations with keys ``"center"``, ``"choice_L"``, and
-        ``"choice_R"``.
+        Positions of ``"center"``, ``"choice_L"``, and ``"choice_R"``, in
+        pixels.
     node : str, optional
-        Position source used for path measures. Use ``"centroid"`` for body
-        centroid or a pose-node name for a tracked keypoint.
+        Body point used for the path. ``"centroid"`` uses the body centroid.
+        Any other name selects a tracked point. Default is ``"centroid"``.
     node_names : sequence of str or None, optional
-        Pose-node names used when ``node`` selects a keypoint from
-        ``trial["nodes"]``.
+        Names of the tracked points, in the order stored in
+        ``trial["nodes"]``. Needed when ``node`` is not ``"centroid"``.
     pix : float or None, optional
-        Centimeters per pixel. If ``None``, the value is derived from
-        ``ports`` and ``port_spacing_cm``.
+        Image scale, in cm per pixel. None computes it from ``ports`` and
+        ``port_spacing_cm``.
     port_spacing_cm : float, optional
-        Physical distance between adjacent ports in centimeters.
+        Distance between adjacent ports, in cm. Default is 4.0.
     landmark_frac : float, optional
-        Fraction of path length used to select the early-heading landmark.
+        Fraction of the path length at which the early heading is read, from
+        0 to 1. Default is 0.2.
     commit_frac : float, optional
-        Fraction of the center-to-chosen-port distance used to define the
-        commitment threshold.
+        Fraction of the center-to-chosen-port distance that marks clear
+        progress toward the chosen port, from 0 to 1. Default is 0.5.
     smooth_sigma : float, optional
-        Standard deviation of the Gaussian filter used for path length and
-        tortuosity.
+        Width of the Gaussian smoothing applied to the path, in video frames.
+        Default is 1.5.
+    entry_config : EntryMeasureConfig or None, optional
+        Settings for the center-entry direction measures. Use the same
+        values as the continuous measures. None uses the defaults.
 
     Returns
     -------
-    tuple of dict and TrialGeometry, or None
-        The first element is a scalar-measure dictionary. The second element is a
-        ``TrialGeometry`` object containing landmarks used for plotting and
-        verification. Returns ``None`` when the trial cannot be measured.
+    tuple of (dict, TrialGeometry) or None
+        The summary measures and the landmarks, or None when the trial
+        cannot be measured. Key measures:
 
-    Notes
-    -----
-    ``dev_unchosen_cm`` is positive when the path moves toward the unchosen port.
-    ``head_to_chosen`` is the heading projection onto the chosen direction at the
-    selected path-length landmark. ``t_peak_lin_vel`` is the elapsed time from
-    center exit to peak linear velocity, in seconds.
+        * ``vel_choice``: speed at choice entry, in cm/s.
+        * ``peak_lin_vel``: peak speed in the segment, in cm/s.
+        * ``t_peak_lin_vel``: time from center exit to peak speed, in seconds.
+        * ``peak_ang_vel``: head turning rate near the speed peak, in
+          radians per second.
+        * ``ang_peak_lag``: time from the speed peak to the turning peak, in
+          seconds.
+        * ``t_choice``: time from center exit to choice entry, in seconds.
+        * ``dev_unc_max``: furthest position along the decision axis toward
+          the unchosen port, as a fraction of the center-to-chosen-port
+          distance. Positive values lie toward the chosen port.
+        * ``t_dev``: time from center exit to that point, in seconds.
+        * ``head_to_chosen``: early head direction along the choice axis,
+          from -1 to 1. Positive values point toward the chosen port.
+        * Center-entry measures ending in ``_init``. See
+          ``entry_scalar_measures``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from erpa import build_trials, compute_session_series
+    >>> rng = np.random.default_rng(1)
+    >>> ports = {"center": np.array([900.0, 350.0]),                 # pixels
+    ...          "choice_L": np.array([900.0, 180.0]),
+    ...          "choice_R": np.array([900.0, 520.0])}
+    >>> behavior = pd.DataFrame({"trial": np.arange(1, 13),
+    ...     "time": 10.0 + 6.0 * np.arange(12), "sampling": 0.3,
+    ...     "rt": rng.uniform(0.4, 0.7, 12).round(3), "target": np.arange(12) % 2})
+    >>> behavior["choice"] = np.where(behavior.trial.isin([4, 9]),
+    ...                               1 - behavior.target, behavior.target)
+    >>> behavior["error"] = (behavior.choice != behavior.target).astype(int)
+    >>> keys, x, y, head = [0.0], [820.0], [350.0], [0.0]
+    >>> for row in behavior.itertuples():
+    ...     enter = (row.time - 6.0) * 25.0          # video frame of center entry
+    ...     leave = enter + row.sampling * 25.0
+    ...     arrive = leave + row.rt * 25.0
+    ...     s = 1 if row.choice else -1              # +1 for the right port
+    ...     dip, bow = rng.uniform(0.0, 30.0), rng.uniform(10.0, 40.0)   # pixels
+    ...     keys += [enter - 15, enter, leave, leave + 4, (leave + arrive) / 2, arrive, arrive + 40]
+    ...     x += [820.0, 860.0, 860.0, 855.0, 860.0 - bow, 860.0, 820.0]
+    ...     y += [350.0, 350.0, 350.0, 350.0 - s * dip, 350.0 + s * 85.0, 350.0 + s * 170.0, 350.0]
+    ...     head += [0.0, 0.0, 0.0, -s * 0.3, s * 0.8, s * 0.5, 0.0]       # radians
+    >>> frame = np.arange(int(keys[-1]) + 50)
+    >>> cx, cy, h = (np.interp(frame, keys, v) for v in (x, y, head))
+    >>> ear = 8.0 * np.c_[np.sin(h), -np.cos(h)]          # half the ear-to-ear line
+    >>> pose = {"leftear": (np.c_[cx, cy] + ear)[:, :, None],
+    ...         "rightear": (np.c_[cx, cy] - ear)[:, :, None]}
+    >>> series = compute_session_series(pose, framerate=25.0,
+    ...     posterior_nodes=("leftear", "rightear"), heading_node=None,
+    ...     pixel_to_cm=4.0 / 170.0)
+    >>> trials = build_trials(behavior, series, frame0_time=4.0, sync_time_s=10.0)
+    >>> from erpa.spatiotemporal.spatial import compute_trial_geometry
+    >>> measures, geometry = compute_trial_geometry(trials[0], ports)
+    >>> {k: round(measures[k], 3) for k in ("t_choice", "peak_lin_vel", "dev_unc_max")}
+    {'t_choice': 0.56, 'peak_lin_vel': 19.68, 'dev_unc_max': -0.051}
     """
     if pix is None:
         pix = cm_per_pixel(ports, port_spacing_cm)
@@ -418,9 +547,9 @@ def compute_trial_geometry(
                                else ports["choice_R"], float)
 
     p = (xy - center) @ u                                     # signed pos on axis
-    toward_unchosen = -s * p                                  # + = wrong direction
-    i_dev = int(np.argmax(toward_unchosen))
-    dev_pix = float(toward_unchosen[i_dev])
+    toward_chosen = s * p                                     # + = toward chosen, - = toward unchosen
+    i_dev = int(np.argmin(toward_chosen))
+    dev_pix = float(toward_chosen[i_dev])
 
     sm = _smooth_xy(xy, smooth_sigma)
     step = np.linalg.norm(np.diff(sm, axis=0), axis=1)
@@ -474,7 +603,7 @@ def compute_trial_geometry(
         peak_ang_vel, ang_peak_lag = np.nan, np.nan
 
     scalars = dict(
-        idx=t["idx"], absolute_trial=int(t.get("absolute_trial", -1)),
+        idx=t["idx"], trial=int(t.get("trial", -1)),
         target=t["target"], choice=choice,
         trial_type=t.get("trial_type", np.nan),
         error=int(t["error"]),
@@ -485,15 +614,28 @@ def compute_trial_geometry(
         peak_ang_vel=peak_ang_vel,
         ang_peak_lag=ang_peak_lag,
         t_choice=(ch - ce) / fps,
-        t_commit=int(idx_commit) / fps,
-        dev_unchosen_cm=dev_pix * pix,
-        dev_unchosen_norm=dev_pix / d_chosen,
+        dev_unc_max=dev_pix / d_chosen,
         t_dev=i_dev / fps,
         head_to_chosen=head_to_chosen,
-        tortuosity=float(total / disp) if disp > 0 else np.nan,
-        path_len_cm=total * pix,
-        path_len_norm=total / d_chosen,
     )
+
+    scalars.update({key: t[key] for key in
+                    ("trial_uid", *SESSION_COLUMNS, *ANIMAL_COLUMNS)
+                    if key in t})
+
+    # Entry samples are independent of the decision-segment
+    # calculations above. The same saved frame supplies position and lin_vel.
+    entry_idx = _entry_index(t, len(t["centroid"]))
+    entry_position = np.full(2, np.nan)
+    if entry_idx is not None:
+        entry_segment = _segment_xy(t, entry_idx, entry_idx, node, node_names)
+        if entry_segment is not None and entry_segment.shape == (1, 2):
+            entry_position = entry_segment[0]
+    scalars.update(entry_scalar_measures(
+        t, ports, center=center, axis=u, side_sign=s,
+        projected_chosen_distance=d_chosen, deviation_position=entry_position,
+        config=entry_config,
+    ))
 
     geom = TrialGeometry(
         idx=int(t["idx"]), choice=choice, error=int(t["error"]), s=s,
@@ -526,49 +668,91 @@ def scalar_feature_matrix(
     landmark_frac: float = 0.2,
     commit_frac: float = 0.5,
     smooth_sigma: float = 1.5,
+    *,
+    entry_config: Optional[EntryMeasureConfig] = None,
 ) -> pd.DataFrame:
-    """Build one row of scalar features for each measurable trial.
+    """Build a table of summary measures with one row per measurable trial.
+
+    Each trial is measured with ``compute_trial_geometry``. Trials whose
+    decision segment is cut off or incomplete are skipped.
 
     Parameters
     ----------
     trials : list of dict
-        Trial dictionaries from ``build_trials`` or ``load_session``.
+        Trials from ``build_trials`` or ``load_session``.
     ports : dict
-        Port locations with keys ``"center"``, ``"choice_L"``, and
-        ``"choice_R"``.
+        Positions of ``"center"``, ``"choice_L"``, and ``"choice_R"``, in
+        pixels.
     node : str, optional
-        Position source used for path measures. Use ``"centroid"`` for body
-        centroid or a pose-node name.
+        Body point used for the path. Default is ``"centroid"``.
     node_names : sequence of str or None, optional
-        Pose-node names used when ``node`` selects a keypoint from
-        ``trial["nodes"]``.
+        Names of the tracked points. Needed when ``node`` is not
+        ``"centroid"``.
     pix : float or None, optional
-        Centimeters per pixel. If ``None``, the value is derived from the port
-        layout.
+        Image scale, in cm per pixel. None computes it from the ports.
     port_spacing_cm : float, optional
-        Physical distance between adjacent ports in centimeters.
+        Distance between adjacent ports, in cm. Default is 4.0.
     landmark_frac : float, optional
-        Fraction of path length used to select the heading landmark.
+        Fraction of the path length at which the early heading is read.
+        Default is 0.2.
     commit_frac : float, optional
-        Fraction of the center-to-chosen-port distance used to define commitment.
+        Fraction of the center-to-chosen-port distance that marks clear
+        progress. Default is 0.5.
     smooth_sigma : float, optional
-        Standard deviation of the Gaussian filter used for path length and
-        tortuosity.
+        Width of the Gaussian path smoothing, in video frames. Default is 1.5.
+    entry_config : EntryMeasureConfig or None, optional
+        Settings for the center-entry direction measures.
 
     Returns
     -------
     pandas.DataFrame
-        Feature table with one row per measured trial.
+        One row per measured trial. Contains the behavioral columns, such as
+        ``sampling`` and ``rt`` in seconds, and the measures listed in
+        ``compute_trial_geometry``. Times are measured from center exit.
 
-    Notes
-    -----
-    The table includes behavioral measures such as ``sampling`` and ``rt``,
-    kinematic measures such as ``vel_choice``, ``peak_lin_vel``,
-    ``t_peak_lin_vel``, and ``peak_ang_vel``, and path measures such as
-    ``dev_unchosen_cm`` and ``tortuosity``. ``t_peak_lin_vel`` is the time from
-    center exit to peak linear velocity, in seconds. Time zero is center exit,
-    not cue onset, trial onset, or movement onset. Trials with clipped or
-    invalid decision segments are skipped.
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from erpa import build_trials, compute_session_series
+    >>> rng = np.random.default_rng(1)
+    >>> ports = {"center": np.array([900.0, 350.0]),                 # pixels
+    ...          "choice_L": np.array([900.0, 180.0]),
+    ...          "choice_R": np.array([900.0, 520.0])}
+    >>> behavior = pd.DataFrame({"trial": np.arange(1, 13),
+    ...     "time": 10.0 + 6.0 * np.arange(12), "sampling": 0.3,
+    ...     "rt": rng.uniform(0.4, 0.7, 12).round(3), "target": np.arange(12) % 2})
+    >>> behavior["choice"] = np.where(behavior.trial.isin([4, 9]),
+    ...                               1 - behavior.target, behavior.target)
+    >>> behavior["error"] = (behavior.choice != behavior.target).astype(int)
+    >>> keys, x, y, head = [0.0], [820.0], [350.0], [0.0]
+    >>> for row in behavior.itertuples():
+    ...     enter = (row.time - 6.0) * 25.0          # video frame of center entry
+    ...     leave = enter + row.sampling * 25.0
+    ...     arrive = leave + row.rt * 25.0
+    ...     s = 1 if row.choice else -1              # +1 for the right port
+    ...     dip, bow = rng.uniform(0.0, 30.0), rng.uniform(10.0, 40.0)   # pixels
+    ...     keys += [enter - 15, enter, leave, leave + 4, (leave + arrive) / 2, arrive, arrive + 40]
+    ...     x += [820.0, 860.0, 860.0, 855.0, 860.0 - bow, 860.0, 820.0]
+    ...     y += [350.0, 350.0, 350.0, 350.0 - s * dip, 350.0 + s * 85.0, 350.0 + s * 170.0, 350.0]
+    ...     head += [0.0, 0.0, 0.0, -s * 0.3, s * 0.8, s * 0.5, 0.0]       # radians
+    >>> frame = np.arange(int(keys[-1]) + 50)
+    >>> cx, cy, h = (np.interp(frame, keys, v) for v in (x, y, head))
+    >>> ear = 8.0 * np.c_[np.sin(h), -np.cos(h)]          # half the ear-to-ear line
+    >>> pose = {"leftear": (np.c_[cx, cy] + ear)[:, :, None],
+    ...         "rightear": (np.c_[cx, cy] - ear)[:, :, None]}
+    >>> series = compute_session_series(pose, framerate=25.0,
+    ...     posterior_nodes=("leftear", "rightear"), heading_node=None,
+    ...     pixel_to_cm=4.0 / 170.0)
+    >>> trials = build_trials(behavior, series, frame0_time=4.0, sync_time_s=10.0)
+    >>> from erpa.spatiotemporal.spatial import scalar_feature_matrix
+    >>> table = scalar_feature_matrix(trials, ports)
+    >>> table[["trial", "choice", "rt", "peak_lin_vel", "dev_unc_max"]].round(3).head(4)
+       trial  choice     rt  peak_lin_vel  dev_unc_max
+    0      1       0  0.554        19.680       -0.051
+    1      2       1  0.685        13.528       -0.047
+    2      3       0  0.443        22.077       -0.021
+    3      4       0  0.685        12.927       -0.031
     """
     if pix is None:
         pix = cm_per_pixel(ports, port_spacing_cm)
@@ -578,22 +762,39 @@ def scalar_feature_matrix(
         res = compute_trial_geometry(
             t, ports, node=node, node_names=node_names, pix=pix,
             port_spacing_cm=port_spacing_cm, landmark_frac=landmark_frac,
-            commit_frac=commit_frac, smooth_sigma=smooth_sigma)
+            commit_frac=commit_frac, smooth_sigma=smooth_sigma, entry_config=entry_config)
         if res is None:
             n_skip += 1
             continue
-        rows.append(res[0])
+        row = dict(res[0])
+        # CSV labels travel with their trial; calculated measures cannot be replaced.
+        standard = {"idx", "trial", "target", "choice", "trial_type", "error",
+                    "cue", "sampling", "rt", *IDENTITY_COLUMNS, "trial_uid"}
+        collisions = (set(t.get("_behavior_columns", ())) & set(row)) - standard
+        if collisions:
+            raise ValueError(f"Behavioral metadata conflicts with computed measures: {sorted(collisions)}.")
+        row = {**t.get("_behavior_metadata", {}), **row}
+        rows.append(row)
 
     if n_skip:
         warnings.warn(f"scalar_feature_matrix skipped {n_skip} trials with a "
                       f"clipped or invalid decision segment.")
-    return pd.DataFrame(rows)
+    table = pd.DataFrame(rows)
+    table.attrs["scalar_schema"] = "entry_and_normalized_v2"
+    table.attrs["entry_velocity_source"] = "trial.lin_vel[events.center_entry]"
+    table.attrs["entry_position_source"] = f"trial.{node}[events.center_entry]"
+    table.attrs["entry_angle_source"] = "shared_continuous[events.center_entry]"
+    table.attrs["angular_algorithm"] = ANGULAR_ALGORITHM
+    table.attrs["angular_config"] = asdict(entry_config or EntryMeasureConfig())
+    table.attrs["angular_context"] = "full_saved_trial_before_output_crop"
+    table.attrs["decision_window"] = "center_exit through choice_entry (unchanged)"
+    return table
 
 
 def deviation_curves(
     trials: Sequence[Trial],
     ports: Ports,
-    n_points: int = 50,
+    n_points: int = 30,
     node: str = "centroid",
     node_names: Optional[Sequence[str]] = None,
     normalize: bool = True,
@@ -602,57 +803,92 @@ def deviation_curves(
     toward: DeviationDirection = "chosen",
     smooth_sigma: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
-    """Build decision-axis deviation curves over normalized path length.
+    """Trace each trial's position along the decision axis against distance traveled.
 
-    Each trajectory is projected onto the decision axis and resampled at equal
-    arc-length intervals. The output x-axis is fraction of path traveled, not
-    time.
+    Each path from center exit to choice entry is projected onto the
+    decision axis and resampled at equal steps of distance traveled. The
+    horizontal axis of each curve is the fraction of the path completed,
+    from 0 to 1. It is not time.
 
     Parameters
     ----------
     trials : list of dict
-        Trial dictionaries from ``build_trials`` or ``load_session``.
+        Trials from ``build_trials`` or ``load_session``.
     ports : dict
-        Port locations with keys ``"center"``, ``"choice_L"``, and
-        ``"choice_R"``.
+        Positions of ``"center"``, ``"choice_L"``, and ``"choice_R"``, in
+        pixels.
     n_points : int, optional
-        Number of samples in each resampled curve.
+        Number of points per curve. Default is 30.
     node : str, optional
-        Position source used for the path. Use ``"centroid"`` for body centroid
-        or a pose-node name.
+        Body point used for the path. Default is ``"centroid"``.
     node_names : sequence of str or None, optional
-        Pose-node names used when ``node`` selects a keypoint from
-        ``trial["nodes"]``.
+        Names of the tracked points. Needed when ``node`` is not
+        ``"centroid"``.
     normalize : bool, optional
-        If ``True``, divide projected position by the center-to-chosen-port
-        distance. If ``False``, return centimeters when ``pix`` is available.
+        True gives positions as a fraction of the center-to-chosen-port
+        distance. False gives positions in cm. Default is True.
     pix : float or None, optional
-        Centimeters per pixel. Used only when ``normalize=False``. If ``None``,
-        the value is derived from the port layout.
+        Image scale, in cm per pixel, used when ``normalize`` is False. None
+        computes it from the ports.
     port_spacing_cm : float, optional
-        Physical distance between adjacent ports in centimeters.
+        Distance between adjacent ports, in cm. Default is 4.0.
     toward : {"chosen", "unchosen"}, optional
-        Direction used for the sign convention. ``"chosen"`` makes movement
-        toward the chosen port positive. ``"unchosen"`` makes movement toward the
-        unchosen port positive.
+        Which direction counts as positive. ``"chosen"`` makes movement
+        toward the chosen port positive. Default is ``"chosen"``.
     smooth_sigma : float, optional
-        Standard deviation of the Gaussian filter applied before arc-length
-        resampling.
+        Width of the Gaussian path smoothing, in video frames. Default is 1.0.
 
     Returns
     -------
-    grid : np.ndarray
-        Normalized arc-length grid with shape ``(n_points,)``.
-    Y : np.ndarray
-        Deviation curves with shape ``(n_kept, n_points)``.
+    grid : numpy.ndarray, shape (n_points,)
+        Fraction of the path completed, from 0 to 1.
+    Y : numpy.ndarray, shape (n_trials, n_points)
+        Position along the decision axis for each kept trial. A value of 1
+        is the chosen port when ``normalize`` is True.
     meta : pandas.DataFrame
-        Trial metadata for the kept curves.
+        One row of trial information per curve.
 
-    Notes
-    -----
-    With ``toward="chosen"``, movement toward the chosen port is positive and
-    movement toward the unchosen port is negative. With ``toward="unchosen"``,
-    that sign convention is reversed to match ``dev_unchosen_cm``.
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from erpa import build_trials, compute_session_series
+    >>> rng = np.random.default_rng(1)
+    >>> ports = {"center": np.array([900.0, 350.0]),                 # pixels
+    ...          "choice_L": np.array([900.0, 180.0]),
+    ...          "choice_R": np.array([900.0, 520.0])}
+    >>> behavior = pd.DataFrame({"trial": np.arange(1, 13),
+    ...     "time": 10.0 + 6.0 * np.arange(12), "sampling": 0.3,
+    ...     "rt": rng.uniform(0.4, 0.7, 12).round(3), "target": np.arange(12) % 2})
+    >>> behavior["choice"] = np.where(behavior.trial.isin([4, 9]),
+    ...                               1 - behavior.target, behavior.target)
+    >>> behavior["error"] = (behavior.choice != behavior.target).astype(int)
+    >>> keys, x, y, head = [0.0], [820.0], [350.0], [0.0]
+    >>> for row in behavior.itertuples():
+    ...     enter = (row.time - 6.0) * 25.0          # video frame of center entry
+    ...     leave = enter + row.sampling * 25.0
+    ...     arrive = leave + row.rt * 25.0
+    ...     s = 1 if row.choice else -1              # +1 for the right port
+    ...     dip, bow = rng.uniform(0.0, 30.0), rng.uniform(10.0, 40.0)   # pixels
+    ...     keys += [enter - 15, enter, leave, leave + 4, (leave + arrive) / 2, arrive, arrive + 40]
+    ...     x += [820.0, 860.0, 860.0, 855.0, 860.0 - bow, 860.0, 820.0]
+    ...     y += [350.0, 350.0, 350.0, 350.0 - s * dip, 350.0 + s * 85.0, 350.0 + s * 170.0, 350.0]
+    ...     head += [0.0, 0.0, 0.0, -s * 0.3, s * 0.8, s * 0.5, 0.0]       # radians
+    >>> frame = np.arange(int(keys[-1]) + 50)
+    >>> cx, cy, h = (np.interp(frame, keys, v) for v in (x, y, head))
+    >>> ear = 8.0 * np.c_[np.sin(h), -np.cos(h)]          # half the ear-to-ear line
+    >>> pose = {"leftear": (np.c_[cx, cy] + ear)[:, :, None],
+    ...         "rightear": (np.c_[cx, cy] - ear)[:, :, None]}
+    >>> series = compute_session_series(pose, framerate=25.0,
+    ...     posterior_nodes=("leftear", "rightear"), heading_node=None,
+    ...     pixel_to_cm=4.0 / 170.0)
+    >>> trials = build_trials(behavior, series, frame0_time=4.0, sync_time_s=10.0)
+    >>> from erpa.spatiotemporal.spatial import deviation_curves
+    >>> grid, Y, meta = deviation_curves(trials, ports)
+    >>> Y.shape
+    (12, 30)
+    >>> Y[0, [0, 15, 29]].round(3)          # start, middle and end of trial 1
+    array([-0.004,  0.461,  0.944])
     """
     center, u, dR, dL = decision_axis(ports)
     if not normalize and pix is None:
@@ -687,8 +923,7 @@ def deviation_curves(
             n_skip += 1
             continue
         rows.append(np.interp(grid * arc[-1], arc, q))
-        meta.append({k: t[k] for k in ("idx", "target", "choice",
-                                       "cue", "rt", "error") if k in t})
+        meta.append(scalar_trial_metadata(t))
 
     if n_skip:
         warnings.warn(f"deviation_curves skipped {n_skip} trials with a clipped "
@@ -699,42 +934,84 @@ def deviation_curves(
 def arclength_signal(
     trials: Sequence[Trial],
     key: str = "lin_vel",
-    n_points: int = 50,
+    n_points: int = 30,
     node: str = "centroid",
     node_names: Optional[Sequence[str]] = None,
     smooth_sigma: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
-    """Resample a per-frame signal over normalized path length.
+    """Resample a trial signal against distance traveled instead of time.
 
-    This represents a signal as a function of distance traveled along the
-    decision path rather than as a function of time.
+    Each signal is taken from center exit to choice entry and resampled at
+    equal steps of distance along the path. This shows, for example, how
+    fast the animal moved at each point of its route.
 
     Parameters
     ----------
     trials : list of dict
-        Trial dictionaries from ``build_trials`` or ``load_session``.
+        Trials from ``build_trials`` or ``load_session``.
     key : str, optional
-        Trial signal to resample.
+        Name of the trial signal. Default is ``"lin_vel"``, the centroid
+        speed in cm/s.
     n_points : int, optional
-        Number of samples in each resampled signal.
+        Number of points per curve. Default is 30.
     node : str, optional
-        Position source used to compute path length. Use ``"centroid"`` for body
-        centroid or a pose-node name.
+        Body point used to measure distance. Default is ``"centroid"``.
     node_names : sequence of str or None, optional
-        Pose-node names used when ``node`` selects a keypoint from
-        ``trial["nodes"]``.
+        Names of the tracked points. Needed when ``node`` is not
+        ``"centroid"``.
     smooth_sigma : float, optional
-        Standard deviation of the Gaussian filter applied before arc-length
-        calculation.
+        Width of the Gaussian path smoothing, in video frames. Default is 1.0.
 
     Returns
     -------
-    grid : np.ndarray
-        Normalized arc-length grid with shape ``(n_points,)``.
-    Y : np.ndarray
-        Resampled signals with shape ``(n_kept, n_points)``.
+    grid : numpy.ndarray, shape (n_points,)
+        Fraction of the path completed, from 0 to 1.
+    Y : numpy.ndarray, shape (n_trials, n_points)
+        The signal at each point, in its own units.
     meta : pandas.DataFrame
-        Trial metadata for the kept curves.
+        One row of trial information per curve.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> from erpa import build_trials, compute_session_series
+    >>> rng = np.random.default_rng(1)
+    >>> ports = {"center": np.array([900.0, 350.0]),                 # pixels
+    ...          "choice_L": np.array([900.0, 180.0]),
+    ...          "choice_R": np.array([900.0, 520.0])}
+    >>> behavior = pd.DataFrame({"trial": np.arange(1, 13),
+    ...     "time": 10.0 + 6.0 * np.arange(12), "sampling": 0.3,
+    ...     "rt": rng.uniform(0.4, 0.7, 12).round(3), "target": np.arange(12) % 2})
+    >>> behavior["choice"] = np.where(behavior.trial.isin([4, 9]),
+    ...                               1 - behavior.target, behavior.target)
+    >>> behavior["error"] = (behavior.choice != behavior.target).astype(int)
+    >>> keys, x, y, head = [0.0], [820.0], [350.0], [0.0]
+    >>> for row in behavior.itertuples():
+    ...     enter = (row.time - 6.0) * 25.0          # video frame of center entry
+    ...     leave = enter + row.sampling * 25.0
+    ...     arrive = leave + row.rt * 25.0
+    ...     s = 1 if row.choice else -1              # +1 for the right port
+    ...     dip, bow = rng.uniform(0.0, 30.0), rng.uniform(10.0, 40.0)   # pixels
+    ...     keys += [enter - 15, enter, leave, leave + 4, (leave + arrive) / 2, arrive, arrive + 40]
+    ...     x += [820.0, 860.0, 860.0, 855.0, 860.0 - bow, 860.0, 820.0]
+    ...     y += [350.0, 350.0, 350.0, 350.0 - s * dip, 350.0 + s * 85.0, 350.0 + s * 170.0, 350.0]
+    ...     head += [0.0, 0.0, 0.0, -s * 0.3, s * 0.8, s * 0.5, 0.0]       # radians
+    >>> frame = np.arange(int(keys[-1]) + 50)
+    >>> cx, cy, h = (np.interp(frame, keys, v) for v in (x, y, head))
+    >>> ear = 8.0 * np.c_[np.sin(h), -np.cos(h)]          # half the ear-to-ear line
+    >>> pose = {"leftear": (np.c_[cx, cy] + ear)[:, :, None],
+    ...         "rightear": (np.c_[cx, cy] - ear)[:, :, None]}
+    >>> series = compute_session_series(pose, framerate=25.0,
+    ...     posterior_nodes=("leftear", "rightear"), heading_node=None,
+    ...     pixel_to_cm=4.0 / 170.0)
+    >>> trials = build_trials(behavior, series, frame0_time=4.0, sync_time_s=10.0)
+    >>> from erpa.spatiotemporal.spatial import arclength_signal
+    >>> grid, speed, meta = arclength_signal(trials, key="lin_vel")
+    >>> speed.shape
+    (12, 30)
+    >>> speed[0, [0, 15, 29]].round(1)       # cm/s at start, middle and end
+    array([ 0.5, 13.1,  4.1])
     """
     grid = np.linspace(0, 1, n_points)
     rows, meta, n_skip = [], [], 0
@@ -758,8 +1035,7 @@ def arclength_signal(
             n_skip += 1
             continue
         rows.append(np.interp(grid * arc[-1], arc, sig))
-        meta.append({k: t[k] for k in ("idx", "target", "choice",
-                                       "cue", "rt", "error") if k in t})
+        meta.append(scalar_trial_metadata(t))
     if n_skip:
         warnings.warn(f"arclength_signal skipped {n_skip} trials.")
     return grid, np.array(rows), as_meta_frame(meta)

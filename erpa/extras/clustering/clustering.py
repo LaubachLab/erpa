@@ -6,6 +6,8 @@ embedding with HDBSCAN. The analysis groups trials by similarity in the measure
 space without specifying the number of clusters.
 """
 
+from erpa.colors import OKABE_ITO, OKABE_ITO_COLORS
+
 import numpy as np
 
 from erpa.spatiotemporal.measures import measure_columns
@@ -14,46 +16,64 @@ from erpa.spatiotemporal.measures import measure_columns
 def cluster_measures(table, measures=None, n_neighbors=None, n_components=2,
                      min_cluster_size=10, min_samples=None, standardize=True,
                      random_state=0):
-    """
-    Embed measure-table rows with PaCMAP and cluster them with HDBSCAN.
+    """Group trials by the similarity of their measures, without setting the number of groups.
 
-    Rows with missing values in the selected measures are dropped before
-    embedding. Optional FDA-derived columns are included when they are present in
-    the table and selected by ``measure_columns`` or by ``measures``.
+    Each trial's measures are mapped to a low-dimensional layout with
+    PaCMAP. Dense regions of that layout are then found with HDBSCAN.
+    Trials with a missing value in a chosen measure are dropped first. Needs
+    the optional ``pacmap``, ``fast_hdbscan``, and ``scikit-learn`` packages.
 
     Parameters
     ----------
     table : pandas.DataFrame
-        Per-trial measure table from ``build_measure_table``.
+        Trial table from ``build_measure_table``.
     measures : list of str or None, optional
-        Measure columns used for embedding and clustering. If ``None``, all
-        numeric measure columns returned by ``measure_columns`` are used.
+        Measures to use. None uses every numeric measure.
     n_neighbors : int or None, optional
-        Number of neighbors used by PaCMAP. If ``None``, PaCMAP selects a value
-        based on the sample size.
+        Number of neighbors PaCMAP uses. None lets PaCMAP choose from the
+        number of trials.
     n_components : int, optional
-        Number of PaCMAP embedding dimensions.
+        Number of layout dimensions. Default is 2.
     min_cluster_size : int, optional
-        Minimum number of samples in an HDBSCAN cluster.
+        Fewest trials in a group. Default is 10.
     min_samples : int or None, optional
-        HDBSCAN density-conservatism parameter. If ``None``, it is set to
+        How strict HDBSCAN is about density. None uses
         ``min_cluster_size``.
     standardize : bool, optional
-        If ``True``, z-score each measure before embedding.
+        Rescale each measure to mean 0 and standard deviation 1 first.
+        Default is True.
     random_state : int, optional
-        Random seed passed to PaCMAP.
+        Seed for PaCMAP. Default is 0.
 
     Returns
     -------
     dict
-        Dictionary with keys ``"embedding"``, ``"labels"``, ``"table"``,
-        ``"measures"``, and ``"rows"``. ``"labels"`` contains HDBSCAN cluster
-        labels, with ``-1`` marking noise points.
+        ``embedding``: the layout, one row per kept trial. ``labels``: the
+        group of each trial, with -1 for trials in no group. ``table``: the
+        kept rows. ``measures``: the measures used. ``rows``: the index of
+        the kept rows.
 
-    Notes
-    -----
-    PaCMAP, fast_hdbscan, and scikit-learn are imported inside this function.
-    Install the optional example dependencies before running this analysis.
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> rng = np.random.default_rng(0)
+    >>> # Sixty trials from two movement styles: fast direct runs and slow,
+    >>> # curved runs. Times in seconds, speeds in cm/s.
+    >>> slow = np.repeat([0, 1], 30)
+    >>> table = pd.DataFrame({"trial": np.arange(1, 61), "error": slow,
+    ...     "rt": rng.normal(0.35 + 0.30 * slow, 0.04),
+    ...     "peak_lin_vel": rng.normal(30.0 - 12.0 * slow, 2.0),
+    ...     "t_peak_lin_vel": rng.normal(0.15 + 0.15 * slow, 0.02),
+    ...     "dev_unc_max": rng.normal(-0.02 - 0.10 * slow, 0.02),
+    ...     "head_to_chosen": rng.normal(0.8 - 0.5 * slow, 0.05)})
+    >>> from erpa.extras.clustering.clustering import cluster_measures
+    >>> result = cluster_measures(table, ["rt", "peak_lin_vel", "t_peak_lin_vel",
+    ...                                   "dev_unc_max", "head_to_chosen"])
+    >>> result["embedding"].shape
+    (60, 2)
+    >>> sorted(set(result["labels"].tolist()))       # two groups, no noise
+    [0, 1]
     """
     import pacmap
     import fast_hdbscan
@@ -90,31 +110,49 @@ def cluster_measures(table, measures=None, n_neighbors=None, n_components=2,
 
 
 def plot_clusters(result, ax=None):
-    """
-    Plot a two-dimensional cluster embedding.
+    """Plot the two-dimensional layout of trials, colored by group.
+
+    Trials in no group, label -1, are drawn as noise.
 
     Parameters
     ----------
     result : dict
-        Output from ``cluster_measures``. Must contain ``"embedding"`` and
-        ``"labels"``.
+        Output of ``cluster_measures``.
     ax : matplotlib.axes.Axes or None, optional
-        Axes on which to draw the plot. If ``None``, a new figure and axes are
-        created.
+        Panel to draw on. None makes a new figure.
 
     Returns
     -------
     matplotlib.axes.Axes
-        Axes containing the cluster plot.
+        The panel with the plot.
 
     Raises
     ------
     ValueError
-        If the embedding has fewer than two dimensions.
+        If the layout has fewer than two dimensions.
 
-    Notes
-    -----
-    HDBSCAN label ``-1`` is plotted as noise.
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import pandas as pd
+    >>> rng = np.random.default_rng(0)
+    >>> # Sixty trials from two movement styles: fast direct runs and slow,
+    >>> # curved runs. Times in seconds, speeds in cm/s.
+    >>> slow = np.repeat([0, 1], 30)
+    >>> table = pd.DataFrame({"trial": np.arange(1, 61), "error": slow,
+    ...     "rt": rng.normal(0.35 + 0.30 * slow, 0.04),
+    ...     "peak_lin_vel": rng.normal(30.0 - 12.0 * slow, 2.0),
+    ...     "t_peak_lin_vel": rng.normal(0.15 + 0.15 * slow, 0.02),
+    ...     "dev_unc_max": rng.normal(-0.02 - 0.10 * slow, 0.02),
+    ...     "head_to_chosen": rng.normal(0.8 - 0.5 * slow, 0.05)})
+    >>> import matplotlib.pyplot as plt
+    >>> from erpa.extras.clustering.clustering import cluster_measures, plot_clusters
+    >>> result = cluster_measures(table, ["rt", "peak_lin_vel", "t_peak_lin_vel",
+    ...                                   "dev_unc_max", "head_to_chosen"])
+    >>> ax = plot_clusters(result)
+    >>> type(ax).__name__
+    'Axes'
+    >>> plt.close("all")
     """
     import matplotlib.pyplot as plt
 
@@ -127,10 +165,10 @@ def plot_clusters(result, ax=None):
 
     noise = labels == -1
     if noise.any():
-        ax.scatter(emb[noise, 0], emb[noise, 1], s=12, c="0.7", label="noise")
-    for c in sorted(set(labels[~noise].tolist())):
+        ax.scatter(emb[noise, 0], emb[noise, 1], s=12, c=OKABE_ITO["silver"], label="noise")
+    for j, c in enumerate(sorted(set(labels[~noise].tolist()))):
         m = labels == c
-        ax.scatter(emb[m, 0], emb[m, 1], s=16, label=f"cluster {c}")
+        ax.scatter(emb[m, 0], emb[m, 1], s=16, color=OKABE_ITO_COLORS[j % len(OKABE_ITO_COLORS)], label=f"cluster {c}")
     ax.set_xlabel("PaCMAP 1")
     ax.set_ylabel("PaCMAP 2")
     ax.legend(loc="best", fontsize=8, frameon=False)

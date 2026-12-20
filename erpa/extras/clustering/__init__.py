@@ -1,1 +1,1 @@
-"""Density clustering and FDA-curve clustering of ERPA measures."""
+"""Density clustering of ERPA scalar measures."""

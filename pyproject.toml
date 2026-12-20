@@ -1,56 +1,88 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "erpa"
-version = "2026.08.08"
-description = "An analysis package for pose-estimation data from decision-making tasks"
+dynamic = ["version"]
+description = "Event-Related Pose Analysis for two-alternative forced-choice tasks"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "BSD-3-Clause" }
-authors = [{ name = "Jason Blackmer, Kevin Chavez Lopez, Sarah Katz, and Mark Laubach" }]
-keywords = ["neuroscience", "pose estimation", "decision making", "kinematics", "SLEAP"]
+license = "GPL-3.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "erpa_dynamics/analysis/_motif_licenses/LICENSE"]
+authors = [
+    { name = "Jason Blackmer" },
+    { name = "Kevin Chavez Lopez" },
+    { name = "Sarah Katz" },
+    { name = "Mark Laubach" },
+]
+keywords = ["neuroscience", "pose estimation", "kinematics", "SLEAP", "trajectory analysis"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: BSD Software License",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
 dependencies = [
-    "numpy",
-    "pandas",
-    "scipy",
-    "h5py",
+    "numpy>=1.24",
+    "pandas>=1.5",
+    "scipy>=1.9",
+    "h5py>=3.8",
+    "joblib>=1.2",
+    "pyarrow>=12",
 ]
 
 [project.optional-dependencies]
-plot    = ["matplotlib", "seaborn"]
-fda     = ["scikit-fda", "fdasrsf"]
-storage = ["xarray", "netcdf4"]
-extras  = [
-    "matplotlib", "seaborn",
-    "scikit-learn", "shap",
-    "aeon", "pacmap", "fast_hdbscan",
+plotting = ["matplotlib>=3.6", "seaborn>=0.12"]
+viewer = ["PySide6>=6.5", "matplotlib>=3.6", "seaborn>=0.12"]
+motifs = [
+    "numba>=0.59", "stumpy>=1.13", "threadpoolctl>=3.1", "tqdm>=4.64",
+    "matplotlib>=3.6", "seaborn>=0.12",
 ]
-all = [
-    "erpa[plot]",
-    "erpa[fda]",
-    "erpa[storage]",
-    "erpa[extras]",
+fda = ["fdasrsf>=2.6"]
+outliers = ["scikit-learn>=1.2", "matplotlib>=3.6"]
+extras = [
+    "scikit-learn>=1.2", "shap", "pacmap", "fast-hdbscan", "aeon>=1.0",
+    "matplotlib>=3.6", "seaborn>=0.12",
 ]
-dev = ["pytest"]
+test = ["pytest>=9", "matplotlib>=3.6", "seaborn>=0.12"]
+trajectory = ["fdasrsf>=2.6", "matplotlib>=3.6", "seaborn>=0.12"]
+notebooks = ["jupyterlab>=4", "ipykernel>=6", "matplotlib>=3.6", "seaborn>=0.12", "fdasrsf>=2.6"]
+# Compatibility names used by existing installation instructions.
+plot = ["matplotlib>=3.6", "seaborn>=0.12"]
+dev = ["pytest>=9", "matplotlib>=3.6", "seaborn>=0.12", "build"]
 
 [project.urls]
 Repository = "https://github.com/LaubachLab/erpa"
+Issues = "https://github.com/LaubachLab/erpa/issues"
+Documentation = "https://github.com/LaubachLab/erpa/tree/main/docs"
+
+[project.scripts]
+erpa-viewer = "erpa.extras.viewer.erpa_viewer:main"
+erpa-extremes-viewer = "erpa.extras.extremes_viewer.erpa_extremes_viewer:main"
+erpa-angle-explorer = "erpa.extras.angle_explorer.erpa_angle_explorer:main"
+erpa-plot-trial = "erpa.plotting.plot_erpa_trial:main"
+
+[tool.setuptools]
+include-package-data = false
+package-dir = {"" = "."}
+
+[tool.setuptools.dynamic]
+version = {attr = "erpa.__version__"}
 
 [tool.setuptools.packages.find]
-include = ["erpa*"]
+where = ["."]
+include = ["erpa", "erpa.*", "erpa_dynamics", "erpa_dynamics.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"erpa" = ["MEASUREMENTS.md"]
+"erpa.plotting" = ["COLORS.md"]
+"erpa.extras" = ["*.md"]
+"erpa.extras.angle_explorer" = ["*.md", "*.pdf", "images/png/*.png", "images/svg/*.svg"]
+"erpa_dynamics.analysis" = ["*.md", "_motif_licenses/LICENSE", "_motif_licenses/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
-filterwarnings = [
-    "ignore::DeprecationWarning:fdasrsf",
-    "ignore::UserWarning",
+markers = [
+    "slow: end-to-end run on the MW02 data in data/; skip with -m \"not slow\"",
 ]
